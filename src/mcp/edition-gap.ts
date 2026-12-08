@@ -1,5 +1,5 @@
 // A typed gap (docs/LOCAL-EDITION.md): the machine-readable answer of a tool
-// that a build of Mana does not serve. Mana Local answers the hosted-only
+// that a build of Mana does not serve. Mana Memory answers the hosted-only
 // tools with it. It names the tool and the edition that serves it, and it
 // makes no network request.
 export type EditionGapResult = {

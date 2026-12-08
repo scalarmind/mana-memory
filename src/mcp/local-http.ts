@@ -1,4 +1,4 @@
-// Mana Local: the MCP server over HTTP, for a store that runs in a container.
+// Mana Memory: the MCP server over HTTP, for a store that runs in a container.
 // Each request carries the bearer token of one agent of the person, and the
 // request is served under that agent's grant. The server answers only a Host
 // header of this machine, so a web page cannot reach it through DNS rebinding.

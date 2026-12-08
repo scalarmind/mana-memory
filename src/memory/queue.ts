@@ -1,6 +1,6 @@
-// Mana Local: this module stands in for a module of the hosted service.
+// Mana Memory: this module stands in for a module of the hosted service.
 // It keeps the names the open modules import and gives the one-person behavior.
-// Mana Local has no review queue, so a memory carries no review signal.
+// Mana Memory has no review queue, so a memory carries no review signal.
 export type ReviewSignal = 'no_key' | 'pointer_shell' | 'end_date_passed' | 'placeholder_title' | 'missing_name'
   | 'duplicate';
 

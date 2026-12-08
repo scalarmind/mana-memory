@@ -1,6 +1,6 @@
-// Mana Local: this module stands in for a module of the hosted service.
+// Mana Memory: this module stands in for a module of the hosted service.
 // It keeps the names the open modules import and gives the one-person behavior.
-// Mana Local holds two audiences: the person's private segment and the tenant
+// Mana Memory holds two audiences: the person's private segment and the tenant
 // segment, which reaches the same person. A named segment audience is refused
 // (docs/LOCAL-EDITION.md, AudiencePolicy).
 import {

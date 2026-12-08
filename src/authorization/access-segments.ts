@@ -1,6 +1,6 @@
-// Mana Local: this module stands in for a module of the hosted service.
+// Mana Memory: this module stands in for a module of the hosted service.
 // It keeps the names the open modules import and gives the one-person behavior.
-// Mana Local holds the grants of one person and two audiences: the person's
+// Mana Memory holds the grants of one person and two audiences: the person's
 // private segment and the tenant segment, which reaches the same person.
 import type { DatabaseTransaction } from '../storage/database.ts';
 import { policyEpochFromCount } from '../audit/event-ledger.ts';
@@ -21,7 +21,7 @@ import {
 import type { RequesterVector } from './types.ts';
 import { refuseRestrictedWidening } from './taxonomy.ts';
 
-// Mana Local has no organization tree: a scope that names an org: node is refused.
+// Mana Memory has no organization tree: a scope that names an org: node is refused.
 function isOrgNodeReference(scope: string): boolean {
   return scope.startsWith('org:');
 }
@@ -269,7 +269,7 @@ export async function grantPrincipalAccess(input: GrantInput & {
 
 // The revoke of one grant, for `mana agent remove`. The revoke is an event in
 // the ledger, and the grant row points to it. A grant that is already revoked
-// gives `{ revoked: false }`. Mana Local has no grant reissue and no grant
+// gives `{ revoked: false }`. Mana Memory has no grant reissue and no grant
 // copies, so the revoke takes the one grant only.
 export async function revokeLocalGrant(input: {
   readonly database: TransactionalDatabase; readonly grantId: string;

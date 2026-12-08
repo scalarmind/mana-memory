@@ -1,6 +1,6 @@
-// Mana Local: this module stands in for a module of the hosted service.
+// Mana Memory: this module stands in for a module of the hosted service.
 // It keeps the names the open modules import and gives the one-person behavior.
-// Mana Local builds no link graph: the link steps of a rebuild do nothing.
+// Mana Memory builds no link graph: the link steps of a rebuild do nothing.
 import type { DatabaseClient, DatabaseTransaction } from '../storage/database.ts';
 
 export type LinkBatchBounds = { readonly artifacts: number; readonly bytes: number; readonly links: number };

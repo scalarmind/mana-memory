@@ -1,6 +1,6 @@
-// Mana Local: this module stands in for a module of the hosted service.
+// Mana Memory: this module stands in for a module of the hosted service.
 // It keeps the names the open modules import and gives the one-person behavior.
-// Mana Local has no X connector; capture never receives an X item.
+// Mana Memory has no X connector; capture never receives an X item.
 import type { CanonicalDocument } from '../knowledge/document.ts';
 import type { DedupeMaterial } from '../knowledge/artifact-identity.ts';
 import type { EdgeType } from '../knowledge/provenance.ts';

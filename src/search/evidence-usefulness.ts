@@ -1,6 +1,6 @@
-// Mana Local: this module stands in for a module of the hosted service.
+// Mana Memory: this module stands in for a module of the hosted service.
 // It keeps the names the open modules import and gives the one-person behavior.
-// Mana Local collects no evidence feedback, so no block is ever suppressed.
+// Mana Memory collects no evidence feedback, so no block is ever suppressed.
 export type EvidenceUsefulness = {
   readonly usefulCount: number;
   readonly noValueCount: number;

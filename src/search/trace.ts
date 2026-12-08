@@ -1,8 +1,8 @@
-// Mana Local: this module stands in for a module of the hosted service.
+// Mana Memory: this module stands in for a module of the hosted service.
 // It keeps the names the open modules import and gives the one-person behavior.
-// Mana Local keeps no retrieval traces: a trace is built for the request that
+// Mana Memory keeps no retrieval traces: a trace is built for the request that
 // asks for it and is not stored. Evidence feedback, which reads a stored trace,
-// is a typed gap in Mana Local.
+// is a typed gap in Mana Memory.
 import { sha256Hex } from '../knowledge/artifact-identity.ts';
 import type { AdmissionDecision, AdmissionMode } from './admission.ts';
 import type { RetrievalPlan } from './plan.ts';

@@ -1,6 +1,6 @@
-// Mana Local: this module stands in for a module of the hosted service.
+// Mana Memory: this module stands in for a module of the hosted service.
 // It keeps the names the open modules import and gives the one-person behavior.
-// Mana Local writes no model summaries; the type describes stored ones.
+// Mana Memory writes no model summaries; the type describes stored ones.
 import type { ProgressiveSummary, SummaryRejectionCode } from './summary.ts';
 
 export type SummaryState =

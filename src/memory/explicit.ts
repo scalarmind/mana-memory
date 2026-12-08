@@ -1042,6 +1042,21 @@ export async function reviewInferredMemory(input: {
   return { state };
 }
 
+// The same refusal as any other write this requester cannot make. Naming
+// the prior would tell them a key they cannot read is occupied, while a
+// read of that key answers as though it is free (2026-09-12).
+async function requireReadableMemory(
+  input: { readonly database: DatabaseHandle; readonly blobStore: BlobStore; readonly requester: RequesterVector },
+  artifactId: string,
+  now: string,
+): Promise<void> {
+  const prior = await readArtifact({
+    database: input.database, blobStore: input.blobStore, artifactId, level: 0,
+    requester: input.requester, evaluatedAt: now, memoryStates: MEMORY_STATES,
+  });
+  if (prior === null) throw new Error('The requester cannot write this memory.');
+}
+
 export async function recordInteractionMemory(input: {
   readonly database: DatabaseHandle;
   readonly blobStore: BlobStore;
@@ -1119,6 +1134,8 @@ export async function recordInteractionMemory(input: {
     || keyedActive?.title === safeText(input.title, 'memory title', 200);
   if (keyedActive !== undefined && keyedActive.body === text && keyedActive.memory_type === input.memoryType && sameTitle) {
     if (!input.requester.allowedActions.includes('correct')) throw new Error('The requester cannot write this memory.');
+    // The answer names the record and confirms its statement (#804).
+    await requireReadableMemory(input, keyedActive.artifact_id, now);
     return {
       artifactId: keyedActive.artifact_id, state: 'active', memoryType: input.memoryType,
       sourceArtifactId: keyedActive.source_artifact_id,
@@ -1156,6 +1173,8 @@ export async function recordInteractionMemory(input: {
     && input.changeReason === undefined && input.priorArtifactId === undefined
     && (memoryKey === null || memoryKey === sameInteraction.memory_key)) {
     if (!input.requester.allowedActions.includes('add')) throw new Error('The requester cannot write this memory.');
+    // A grant of the same principal with a lower clearance reads nothing here (#804).
+    await requireReadableMemory(input, sameInteraction.artifact_id, now);
     return {
       artifactId: sameInteraction.artifact_id, state: 'active', memoryType: input.memoryType,
       sourceArtifactId: sameInteraction.source_artifact_id,
@@ -1190,15 +1209,7 @@ export async function recordInteractionMemory(input: {
     if (!/^art_[0-9a-f]{64}$/u.test(priorArtifactId)) {
       throw new Error('The prior memory artifact identifier is not valid.');
     }
-    const prior = await readArtifact({
-      database: input.database, blobStore: input.blobStore,
-      artifactId: priorArtifactId, level: 0,
-      requester: input.requester, evaluatedAt: now, memoryStates: MEMORY_STATES,
-    });
-    // The same refusal as any other write this requester cannot make. Naming
-    // the prior would tell them a key they cannot read is occupied, while a
-    // read of that key answers as though it is free (2026-09-12).
-    if (prior === null) throw new Error('The requester cannot write this memory.');
+    await requireReadableMemory(input, priorArtifactId, now);
   }
   const activeMemoryRows = await input.database.query<{ title: string; body: string }>(
     `SELECT document.title, document.body

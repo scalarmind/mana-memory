@@ -1,4 +1,4 @@
-// Mana Local: the agents of the person. Each agent holds one grant and one
+// Mana Memory: the agents of the person. Each agent holds one grant and one
 // bearer token for the HTTP MCP server. The store keeps the SHA-256 of each
 // token, never the token, in a private file of the state directory.
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
@@ -16,7 +16,7 @@ export type LocalAgent = {
 
 const AGENT_NAME = /^[a-z0-9][a-z0-9._-]{0,63}$/u;
 const AGENTS_FILE = 'agents.json';
-const TOKEN_PREFIX = 'mana_local_';
+const TOKEN_PREFIX = 'mana_memory_';
 
 export function agentName(value: string): string {
   if (!AGENT_NAME.test(value)) throw new Error('An agent name is lowercase letters, digits, dot, dash or underscore, at most 64 characters.');

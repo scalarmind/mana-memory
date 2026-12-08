@@ -1,4 +1,4 @@
-// Mana Local: this module stands in for a module of the hosted service.
+// Mana Memory: this module stands in for a module of the hosted service.
 // It keeps the names the open modules import and gives the one-person behavior.
 // The authorized rows of the stored-activity listing.
 const PERSONAL_VAULT_PATTERN = '^(person:[a-z0-9][a-z0-9._-]{0,127})#[a-z0-9][a-z0-9._-]{0,63}$';

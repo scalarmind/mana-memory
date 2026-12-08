@@ -1,6 +1,6 @@
-// Mana Local: this module stands in for a module of the hosted service.
+// Mana Memory: this module stands in for a module of the hosted service.
 // It keeps the names the open modules import and gives the one-person behavior.
-// Mana Local has no ledger operator: a write runs as it is, and the local
+// Mana Memory has no ledger operator: a write runs as it is, and the local
 // chain is verified after it.
 import type { DatabaseClient } from './database.ts';
 import { verifyStoredLedger } from './repository.ts';

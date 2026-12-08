@@ -1,10 +1,50 @@
-# Mana Local
+<p align="center">
+  <img src="assets/mana-mark.webp" width="96" height="96" alt="Mana">
+</p>
 
-Mana Local is a memory store for your AI agents. It runs on your machine.
-Your agents store records and find them again through MCP (Model Context Protocol).
-Mana Local makes no network request of its own.
+<h1 align="center">Mana Memory</h1>
 
-## Start with Docker
+<p align="center">
+  <strong>A self-hosted memory for your AI agents.</strong><br>
+  Your agents remember what you told them. Your data stays on your machine.
+</p>
+
+<p align="center">
+  <a href="#start-in-two-minutes">Start</a> ·
+  <a href="#how-it-works">How it works</a> ·
+  <a href="#mana-memory-and-hosted-mana">Compare</a> ·
+  <a href="#limits">Limits</a> ·
+  <a href="https://mana.scalarmind.com">Hosted Mana</a>
+</p>
+
+---
+
+Each new agent session starts with no memory.
+You explain the same decisions, conventions, and facts again and again.
+Mana Memory gives Claude Code, Codex, and any other MCP client one durable memory that they share.
+
+- **Remember once, use in every session.** A record that one agent stores, the next agent finds.
+- **Records that you can trust.** Each record has a stable key, its revisions, and its provenance. A correction keeps the prior version.
+- **Access for each agent.** Each agent holds its own grant and token. When you remove an agent, its token opens nothing.
+- **Private by design.** Mana Memory runs on your machine. It makes no network request of its own and sends no telemetry.
+- **Small to run.** One Node.js process and one folder. You need no database server.
+
+## How it works
+
+```mermaid
+flowchart LR
+  A["Claude Code"] -- "MCP over stdio" --> M
+  B["Codex or any MCP client"] -- "MCP over HTTP, bearer token<br/>127.0.0.1:8765" --> M
+  M["Mana Memory<br/>one grant for each agent<br/>authorization in each query"] --> S[("Store folder<br/>~/.mana-memory")]
+```
+
+Your agents call Mana Memory through MCP (Model Context Protocol).
+Mana Memory applies the authorization of the agent in the search query itself, before it reads a record.
+The store is an embedded PostgreSQL ([PGlite](https://pglite.dev)) and a folder of files on your disk.
+
+## Start in two minutes
+
+### With Docker
 
 ```sh
 docker compose run --rm mana init
@@ -22,10 +62,11 @@ claude mcp add --transport http mana http://127.0.0.1:8765/mcp \
 ```
 
 Any MCP client that sends a bearer token can connect to the same address.
+The port is published on `127.0.0.1` only.
 
-## Start without Docker
+### Without Docker
 
-You need Node.js 22.18 or later.
+You need Node.js 26 or later (26 is the current LTS line).
 
 ```sh
 npm ci --omit=dev
@@ -34,7 +75,10 @@ node src/cli.ts agent add claude-code
 claude mcp add mana -- node "$PWD/src/cli.ts" mcp --agent claude-code
 ```
 
-Over stdio, the agent name selects the grant, and no token is necessary.
+Over stdio, the agent name selects the grant, and you need no token.
+
+Then ask your agent: *"Remember that our API uses snake_case field names."*
+In a later session, ask it how the API names its fields.
 
 ## Commands
 
@@ -50,10 +94,10 @@ Over stdio, the agent name selects the grant, and no token is necessary.
 | `search <query>` | Searches the store. |
 | `memory list` | Lists the active records. |
 
-The store is in `--state`, or in `MANA_STATE`, or in `~/.mana-local`.
+The store is in `--state`, or in `MANA_STATE`, or in `~/.mana-memory`.
 
-To add or remove an agent while the container runs, stop it first.
 One process at a time can open the store.
+To add or remove an agent while the container runs, stop the container first:
 
 ```sh
 docker compose stop
@@ -61,27 +105,40 @@ docker compose run --rm mana agent add codex
 docker compose up -d
 ```
 
-## What Mana Local serves
+## Mana Memory and hosted Mana
 
-- One person. Each agent of that person holds its own grant.
-- Search in lexical order, with authorization in the candidate query.
-- Records under stable keys, with their revisions and their provenance.
-- Skills: the person can read and write them.
+Mana Memory is the self-hosted edition of [Mana](https://mana.scalarmind.com).
+Use the hosted service when a team shares its memory, or when you want answers with citations.
 
-A tool that needs the hosted service answers with a typed gap: `mana_answer`, the session tools,
-`mana_memory_propose`, and `mana_evidence_feedback`.
-A typed gap is a machine-readable statement: `{"status":"edition_gap","tool":"...","edition":"cloud"}`.
-A team of several people needs Mana Cloud.
+| | Mana Memory | [Hosted Mana](https://mana.scalarmind.com) |
+| --- | --- | --- |
+| Where it runs | Your machine | `mana.scalarmind.com` |
+| People | One person, many agents | A team: members, roles, private and shared records |
+| Search | Lexical order | Ranked search |
+| Answers with citations (`mana_answer`) | Not served | Served |
+| Agent sessions and proposed memories | Not served | Served |
+| Account | None | Sign-in |
+| Price | Free | Free plan, then paid plans |
+
+## Limits
+
+- **One person.** All agents belong to the one person who runs the store. A second person needs hosted Mana.
+- **Lexical search.** Results come in lexical order. Local embeddings come in a later release.
+- **Hosted-only tools.** `mana_answer`, the session tools, `mana_memory_propose`, and `mana_evidence_feedback` return a typed gap: `{"status":"edition_gap","tool":"...","edition":"cloud"}`. A typed gap is a machine-readable statement of what the edition does not serve.
+- **One process.** One process at a time opens the store. Stop the server before you run another command on the same store.
+- **No dashboard.** You use the command line and your agents.
+- **No built-in backup.** Back up the store folder.
+- **Store format.** The store follows the PostgreSQL version of PGlite. Version 0.2.0 uses PostgreSQL 19 and cannot open a store from Mana Local 0.1.0 (PostgreSQL 18). Create a new store for 0.2.0.
 
 ## Your data
 
-The store is a directory on your machine (the Docker volume `mana-data`).
-Back it up as you back up any other directory.
-Mana Local sends no telemetry.
+The store is a folder on your machine (the Docker volume `mana-data`).
+Back it up as you back up any other folder.
+Mana Memory sends no telemetry and does not check for updates.
 
 ## License
 
-Mana Local is source-available under the Functional Source License, Version 1.1, ALv2 Future License
+Mana Memory is source-available under the Functional Source License, Version 1.1, ALv2 Future License
 (FSL-1.1-ALv2). See `LICENSE.md`.
 Two years after the release of a version, that version is also available under the Apache License 2.0.
 

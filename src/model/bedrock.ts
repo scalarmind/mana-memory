@@ -1,6 +1,6 @@
-// Mana Local: this module stands in for a module of the hosted service.
+// Mana Memory: this module stands in for a module of the hosted service.
 // It keeps the names the open modules import and gives the one-person behavior.
-// Mana Local talks only to a model server on this machine (Ollama or LM Studio).
+// Mana Memory talks only to a model server on this machine (Ollama or LM Studio).
 import type { EmbeddingProvider, JsonSchema, ModelUsage, StructuredGenerationProvider } from './provider.ts';
 
 export const BEDROCK_ENVIRONMENT = {
@@ -9,7 +9,7 @@ export const BEDROCK_ENVIRONMENT = {
   embedModel: 'MANA_BEDROCK_EMBED_MODEL',
 } as const;
 
-const NOT_LOCAL = 'Mana Local does not use Amazon Bedrock. Use Ollama or LM Studio on this machine.';
+const NOT_LOCAL = 'Mana Memory does not use Amazon Bedrock. Use Ollama or LM Studio on this machine.';
 
 export class BedrockClient implements StructuredGenerationProvider, EmbeddingProvider {
   readonly providerId = 'bedrock' as const;

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Mana Local: the command line of the one-person edition.
+// Mana Memory: the command line of the one-person edition.
 import { homedir } from 'node:os';
 import { resolve } from 'node:path';
 import {
@@ -7,6 +7,7 @@ import {
 } from './application.ts';
 import { readRetrievalBounds } from './config/bounds.ts';
 import { actingAgentOf, agentName, newAgentToken, readAgents, tokenSha256, writeAgents } from './local/agents.ts';
+import { explainStoreFailure } from './local/store-version.ts';
 import { LOCAL_HTTP_PORT, startLocalHttpServer } from './mcp/local-http.ts';
 import { startManaMcpServer } from './mcp/server.ts';
 import { sha256Hex } from './knowledge/artifact-identity.ts';
@@ -16,7 +17,7 @@ import { LOCAL_PERSON } from './application.ts';
 const MEMORY_TYPES = ['event', 'preference', 'entity_state', 'case'] as const;
 type MemoryType = typeof MEMORY_TYPES[number];
 
-const USAGE = `Mana Local: a memory store for your AI agents, on your machine.
+const USAGE = `Mana Memory: a memory store for your AI agents, on your machine.
 
 Usage: mana <command> [options]
 
@@ -30,7 +31,7 @@ Usage: mana <command> [options]
   search <query>               Search the store.
   memory list [--prefix P]     List the active records.
 
-The store is in --state, or MANA_STATE, or ~/.mana-local.`;
+The store is in --state, or MANA_STATE, or ~/.mana-memory.`;
 
 type Output = { readonly log: (line: string) => void; readonly error: (line: string) => void };
 
@@ -60,7 +61,7 @@ function words(args: readonly string[]): readonly string[] {
 }
 
 export function stateDirectoryOf(args: readonly string[], environment: Readonly<Record<string, string | undefined>>): string {
-  return resolve(optionValue(args, '--state') ?? environment['MANA_STATE'] ?? resolve(homedir(), '.mana-local'));
+  return resolve(optionValue(args, '--state') ?? environment['MANA_STATE'] ?? resolve(homedir(), '.mana-memory'));
 }
 
 export async function main(
@@ -73,11 +74,12 @@ export async function main(
     output.log(USAGE);
     return command === undefined ? 2 : 0;
   }
+  let stateDirectory: string | undefined;
   try {
-    const stateDirectory = stateDirectoryOf(args, environment);
+    stateDirectory = stateDirectoryOf(args, environment);
     if (command === 'init') {
       const paths = await initializeMana(stateDirectory);
-      output.log(`Mana Local store ready at ${paths.root}.`);
+      output.log(`Mana Memory store ready at ${paths.root}.`);
       output.log('Next: mana agent add <name>');
       return 0;
     }
@@ -129,7 +131,7 @@ export async function main(
       if (!Number.isInteger(port) || port < 1 || port > 65_535) throw new Error('The port must be a number from 1 to 65535.');
       const host = optionValue(args, '--host') ?? environment['MANA_HOST'] ?? '127.0.0.1';
       const handle = await startLocalHttpServer({ stateDirectory, host, port, bounds: readRetrievalBounds(environment) });
-      output.log(`Mana Local MCP is listening on ${host}:${handle.port}/mcp.`);
+      output.log(`Mana Memory MCP is listening on ${host}:${handle.port}/mcp.`);
       const stop = (): void => { void handle.close().then(() => process.exit(0)); };
       process.once('SIGINT', stop);
       process.once('SIGTERM', stop);
@@ -167,8 +169,9 @@ export async function main(
     }
     output.error(USAGE);
     return 2;
-  } catch (error) {
-    output.error(error instanceof Error ? error.message : 'Mana Local failed with an unknown error.');
+  } catch (failure) {
+    const error = await explainStoreFailure(stateDirectory, failure);
+    output.error(error instanceof Error ? error.message : 'Mana Memory failed with an unknown error.');
     return 1;
   }
 }

@@ -1,4 +1,4 @@
-// The record format of the local edition (Mana Local, phase P2): one
+// The record format of the local edition (Mana Memory, phase P2): one
 // JSON line for each keyed record, with its revision chain oldest first. An
 // artifact id depends on the tenant, the writer and the time, so it does not
 // travel; the SHA-256 of each statement does, and the import matches on it.

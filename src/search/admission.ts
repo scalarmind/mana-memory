@@ -1,6 +1,6 @@
-// Mana Local: this module stands in for a module of the hosted service.
+// Mana Memory: this module stands in for a module of the hosted service.
 // It keeps the names the open modules import and gives the one-person behavior.
-// Mana Local admits each authorized candidate, in order, up to the token budget.
+// Mana Memory admits each authorized candidate, in order, up to the token budget.
 export const ADMISSION_REASONS = [
   'accepted', 'authorization_denied', 'representation_not_ready', 'context_type_denied',
   'provenance_missing', 'rank_below_minimum', 'contradicted', 'superseded', 'duplicate',

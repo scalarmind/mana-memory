@@ -1,6 +1,6 @@
-// Mana Local: this module stands in for a module of the hosted service.
+// Mana Memory: this module stands in for a module of the hosted service.
 // It keeps the names the open modules import and gives the one-person behavior.
-// Mana Local writes no model summaries. The types describe a summary that an
+// Mana Memory writes no model summaries. The types describe a summary that an
 // imported store may hold; the version name keeps stored rows comparable.
 export const SUMMARY_PROMPT_VERSION = 'mana-summary-v6';
 

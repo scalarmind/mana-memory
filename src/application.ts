@@ -1,5 +1,5 @@
-// Mana Local: the application layer of the one-person edition.
-// It serves the MCP tools of Mana Local from the open modules. A tool that
+// Mana Memory: the application layer of the one-person edition.
+// It serves the MCP tools of Mana Memory from the open modules. A tool that
 // needs the hosted service answers with EDITION_GAP_MESSAGE.
 import { join } from 'node:path';
 import { listCurrentSkillVersions, readCurrentSkillVersion, readSkillParts, skillVersionShaHistory } from './knowledge/skills.ts';
@@ -69,7 +69,7 @@ async function labelledBlocks<T extends { readonly artifactId: string }>(
 // Move 166: one place where a judgment orders a served result list. The
 // caller passes the chain and receives the judgment; with no chain the list
 // is returned exactly as the deterministic search produced it.
-// Mana Local serves one person. The CLI and every agent grant name the same
+// Mana Memory serves one person. The CLI and every agent grant name the same
 // principal, whatever the operating system user is, so a store moves between
 // a host and a container unchanged.
 export const LOCAL_PERSON = 'person:local';
@@ -656,7 +656,7 @@ export async function getArtifactMana(input: {
   readonly level: ReadLevel;
   readonly requester?: RequesterVector;
   readonly now?: string;
-  // Mana Local keeps no link index, so a read carries no links.
+  // Mana Memory keeps no link index, so a read carries no links.
   readonly links?: boolean;
 }): Promise<ArtifactReadResult | null> {
   return withDatabase(input.stateDirectory, async (database, paths) => {
@@ -962,7 +962,7 @@ export async function authorSkillMana(input: {
 // head, query, authorized list). Not metered: nothing here appends an
 // answer_metered event. A missing provider is a result, not an error.
 
-// Mana Local orders search results lexically (docs/LOCAL-EDITION.md). The
+// Mana Memory orders search results lexically (docs/LOCAL-EDITION.md). The
 // server tries this path only when the process names a model provider, and
 // then serves the lexical order after this refusal.
 export async function smartSearchMana(_input: {
@@ -979,7 +979,7 @@ export async function smartSearchMana(_input: {
   readonly judge?: JudgmentDeps | undefined;
   readonly onJudgment?: ((judgment: SearchJudgment) => void) | undefined;
 }): Promise<readonly SearchResult[]> {
-  throw new Error('Mana Local orders search results lexically.');
+  throw new Error('Mana Memory orders search results lexically.');
 }
 
 function contextBoundary(input: {
@@ -999,7 +999,7 @@ function contextBoundary(input: {
     readable: async (artifactIds) => readableArtifactIds({
       database: input.database, artifactIds, requester: input.requester, evaluatedAt: input.now,
     }),
-    // Mana Local writes no model summaries.
+    // Mana Memory writes no model summaries.
     summary: async () => null,
   };
 }
@@ -1129,7 +1129,7 @@ export async function retrieveContextMana(input: {
       admissionMode: input.admissionMode ?? 'shadow',
       search: async (query) => {
         const explicitUrl = explicitManaMoveUrl(query);
-        // Mana Local orders candidates lexically.
+        // Mana Memory orders candidates lexically.
         const candidates = async (): Promise<readonly SearchResult[]> => searchKnowledge({
           database, query, requester, evaluatedAt: now,
           ...(input.collectionIds === undefined ? {} : { collectionIds: input.collectionIds }),
@@ -1188,7 +1188,7 @@ export async function retrieveContextMana(input: {
         return results;
       } } : {}),
       read: async (artifactId) => artifactRead(artifactId, 4),
-      // Mana Local keeps no evidence feedback and stores no trace.
+      // Mana Memory keeps no evidence feedback and stores no trace.
       usefulness: async () => new Map(),
       storeTrace: async (facts) => (held.trace = retrievalTrace({
         requestId: planned.plan.requestId,
@@ -1203,7 +1203,7 @@ export async function retrieveContextMana(input: {
     });
     const trace = held.trace;
     if (trace === undefined) throw new Error('The retrieval trace is not available.');
-    // Mana Local does not consolidate project records.
+    // Mana Memory does not consolidate project records.
     const consolidatedProjectRecords = null;
     // Move 168: every item carries its stored label, including the family
     // members this function builds itself, because an answer written from
@@ -1259,7 +1259,7 @@ export async function recordMcpSessionOpenedMana(input: {
   readonly actingAgent: string;
   readonly now: string;
 }): Promise<{ readonly recorded: boolean }> {
-  // Mana Local sends no counts anywhere, so it keeps no session count.
+  // Mana Memory sends no counts anywhere, so it keeps no session count.
   void input;
   return { recorded: false };
 }
@@ -1271,7 +1271,7 @@ export async function recordMcpSessionOpenedMana(input: {
 // unavailable or malformed). The meter never takes a result away: a write
 // that fails is dropped. The caller decides what a refusal means.
 
-// The tools that Mana Local does not serve (docs/LOCAL-EDITION.md): each
+// The tools that Mana Memory does not serve (docs/LOCAL-EDITION.md): each
 // answers with its typed gap and makes no network request.
 const gap = (tool: string) => async (_input: object): Promise<never> => {
   throw new EditionGap(tool);
@@ -1292,7 +1292,7 @@ export async function answerMana(_input: object): Promise<{ readonly model: stri
   throw new EditionGap('mana_answer');
 }
 
-// Mana Local has no plan and no meter: a call runs as it is.
+// Mana Memory has no plan and no meter: a call runs as it is.
 export async function meteredModelCallMana<T>(input: {
   readonly stateDirectory: string;
   readonly surface: MeteredSurface;
@@ -1312,7 +1312,7 @@ export async function usageMeterMana(_input: {
   return undefined;
 }
 
-// Mana Local has no plan and no memory ceiling: a write adds no line.
+// Mana Memory has no plan and no memory ceiling: a write adds no line.
 export async function memoryCeilingLineMana(_input: {
   readonly stateDirectory: string;
   readonly upgradeUrl?: string;

@@ -1,6 +1,6 @@
-// Mana Local: this module stands in for a module of the hosted service.
+// Mana Memory: this module stands in for a module of the hosted service.
 // It keeps the names the open modules import and gives the one-person behavior.
-// Mana Local has no organization tree: the tenant segment is the only wide
+// Mana Memory has no organization tree: the tenant segment is the only wide
 // audience, and it reaches the one person.
 import type { DatabaseClient, DatabaseTransaction } from '../storage/database.ts';
 import { lockTenantLedger } from '../storage/repository.ts';

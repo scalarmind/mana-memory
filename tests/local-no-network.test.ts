@@ -12,7 +12,7 @@ import { createManaMcpServer } from '../src/mcp/server.ts';
 
 // docs/LOCAL-EDITION.md, "Proof of no telemetry": with every network path
 // replaced by a stub that fails, the CLI and the MCP tools make zero calls.
-test('Mana Local makes no network call from the CLI or the MCP tools.', async (t) => {
+test('Mana Memory makes no network call from the CLI or the MCP tools.', async (t) => {
   const calls: string[] = [];
   const originalFetch = globalThis.fetch;
   const originalConnect = net.connect;
@@ -32,13 +32,13 @@ test('Mana Local makes no network call from the CLI or the MCP tools.', async (t
     net.connect = originalConnect;
     net.createConnection = originalCreateConnection;
   });
-  const stateDirectory = await mkdtemp(resolve(tmpdir(), 'mana-local-offline-'));
+  const stateDirectory = await mkdtemp(resolve(tmpdir(), 'mana-memory-offline-'));
   t.after(() => rm(stateDirectory, { recursive: true, force: true }));
   const output = { log: () => undefined, error: () => undefined };
   const run = async (...args: string[]) => main([...args, '--state', stateDirectory], {}, output);
   assert.equal(await run('init'), 0);
   assert.equal(await run('agent', 'add', 'codex'), 0);
-  assert.equal(await run('remember', '--key', 'learning/offline', '--text', 'Mana Local works offline.'), 0);
+  assert.equal(await run('remember', '--key', 'learning/offline', '--text', 'Mana Memory works offline.'), 0);
   assert.equal(await run('search', 'offline'), 0);
 
   const [agent] = await readAgents(stateDirectory);

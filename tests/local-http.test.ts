@@ -14,14 +14,14 @@ type Rpc = { readonly result?: { readonly isError?: boolean; readonly content?: 
 // The server holds the store, as one process at a time does (PGlite). A seed
 // writes before the server starts; stop() frees the store for the CLI.
 async function store(t: { after: (fn: () => Promise<void>) => void }, seed?: (stateDirectory: string) => Promise<void>) {
-  const stateDirectory = await mkdtemp(resolve(tmpdir(), 'mana-local-http-'));
+  const stateDirectory = await mkdtemp(resolve(tmpdir(), 'mana-memory-http-'));
   t.after(() => rm(stateDirectory, { recursive: true, force: true }));
   const lines: string[] = [];
   const output = { log: (line: string) => lines.push(line), error: (line: string) => lines.push(line) };
   const run = async (...args: string[]) => main([...args, '--state', stateDirectory], {}, output);
   assert.equal(await run('init'), 0);
   assert.equal(await run('agent', 'add', 'claude-code'), 0);
-  const token = /Token \(shown once\): (mana_local_[A-Za-z0-9_-]+)/u.exec(lines.join('\n'))?.[1];
+  const token = /Token \(shown once\): (mana_memory_[A-Za-z0-9_-]+)/u.exec(lines.join('\n'))?.[1];
   assert.ok(token);
   if (seed !== undefined) await seed(stateDirectory);
   let server: Awaited<ReturnType<typeof startLocalHttpServer>> | undefined = await startLocalHttpServer({ stateDirectory, port: 0 });
@@ -62,12 +62,12 @@ test('An agent with its token stores a record over HTTP and finds it.', async (t
   assert.ok(names.includes('mana_search') && names.includes('mana_remember_interaction'), names.join(','));
   const stored = await tool('mana_remember_interaction', {
     interactionId: 'test-1', memoryType: 'case', memoryKey: 'learning/loopback',
-    title: 'Publish on loopback only', text: 'Publish the Mana Local port on 127.0.0.1 only.',
+    title: 'Publish on loopback only', text: 'Publish the Mana Memory port on 127.0.0.1 only.',
   });
   assert.notEqual(stored?.isError, true, stored?.content?.[0]?.text);
   const found = await tool('mana_search', { query: 'loopback port' });
   assert.notEqual(found?.isError, true, found?.content?.[0]?.text);
-  assert.match(found?.content?.[0]?.text ?? '', /Publish the Mana Local port/u);
+  assert.match(found?.content?.[0]?.text ?? '', /Publish the Mana Memory port/u);
 });
 
 test('A hosted-only tool answers with its typed gap.', async (t) => {
@@ -80,7 +80,7 @@ test('A hosted-only tool answers with its typed gap.', async (t) => {
 test('A request without a valid token, or with a foreign Host header, is refused.', async (t) => {
   const { call, run, port, stop, start } = await store(t);
   assert.equal((await call('tools/list', {}, { authorization: '' })).status, 401);
-  assert.equal((await call('tools/list', {}, { authorization: 'Bearer mana_local_notavalidtokenatall' })).status, 401);
+  assert.equal((await call('tools/list', {}, { authorization: 'Bearer mana_memory_notavalidtokenatall' })).status, 401);
   // fetch() cannot set a Host header, so this request goes through node:http.
   const foreignHost = await new Promise<number | undefined>((accept, reject) => {
     const sent = httpRequest({ host: '127.0.0.1', port, path: '/mcp', method: 'POST',
@@ -99,7 +99,7 @@ test('A request without a valid token, or with a foreign Host header, is refused
   assert.equal((await call('tools/list', {})).status, 401);
 });
 
-test('A named segment audience is refused in Mana Local.', async (t) => {
+test('A named segment audience is refused in Mana Memory.', async (t) => {
   const { tool } = await store(t);
   const refused = await tool('mana_remember_interaction', {
     interactionId: 'test-2', memoryType: 'case', memoryKey: 'note/x', text: 'A statement.',

@@ -1,5 +1,5 @@
-# Mana Local in a container. The store lives in the volume at /data.
-FROM node:22-bookworm-slim
+# Mana Memory in a container. The store lives in the volume at /data.
+FROM node:26-trixie-slim
 WORKDIR /app
 ENV NODE_ENV=production
 COPY package.json package-lock.json ./
