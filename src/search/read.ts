@@ -1,0 +1,610 @@
+import type { AuthorizationAction } from '../authorization/vocabulary.ts';
+import { buildAuthorizationPredicate } from '../authorization/predicate.ts';
+import type { RequesterVector } from '../authorization/types.ts';
+import { authorizationFacts, type AuthorizationFacts } from '../authorization/evaluation.ts';
+import { sha256Hex } from '../knowledge/artifact-identity.ts';
+import type { EvidenceBlock } from '../knowledge/document.ts';
+import type { BlobStore } from '../storage/blob-store.ts';
+import type { DatabaseClient } from '../storage/database.ts';
+import type { MemoryState } from '../memory/explicit.ts';
+import { activeGenerationId } from './search.ts';
+
+export type ReadLevel = 0 | 1 | 2 | 3 | 4 | 5;
+
+export type ProvenanceView = {
+  readonly fromKind: string;
+  readonly fromId: string;
+  readonly toKind: string;
+  readonly toId: string;
+  readonly edgeType: string;
+};
+
+export type ArtifactReadResult = {
+  readonly level: ReadLevel;
+  readonly identity: {
+    readonly artifactId: string;
+    readonly documentId: string;
+    readonly title: string;
+    readonly sourceUrl: string;
+    readonly sourceType: string;
+  };
+  readonly preview: null | { readonly text: string };
+  readonly context: null | {
+    readonly authorId: string;
+    readonly authorName: string | null;
+    readonly createdAt: string;
+    readonly language: string | null;
+    readonly links: readonly string[];
+    readonly connectionId: string;
+    readonly nativeUserId: string;
+    readonly sourceNativeId: string | null;
+    readonly contentKind: string;
+  };
+  readonly document: null | { readonly body: string };
+  readonly evidence: null | {
+    readonly blocks: readonly EvidenceBlock[];
+    readonly provenance: readonly ProvenanceView[];
+    readonly history: readonly ArtifactHistoryEntry[];
+  };
+  readonly original: null | {
+    readonly contentType: string;
+    readonly sha256: string;
+    readonly bytes: number;
+    readonly encoding: 'utf8' | 'base64';
+    readonly content: string;
+  };
+};
+
+export type ArtifactHistoryEntry = {
+  readonly sequence: string;
+  readonly type: string;
+  readonly recordedAt: string;
+  readonly validFrom: string;
+  readonly actorPrincipal: string;
+  readonly hash: string;
+};
+
+export type ArtifactAccessExplanation = {
+  readonly artifactId: string;
+  readonly decision: 'authorized';
+  readonly action: 'explain';
+  readonly policyEpoch: string;
+  readonly projectionGenerationId: string;
+  readonly factors: readonly string[];
+};
+
+type ReadCandidate = {
+  artifact_id: string;
+  document_id: string;
+  title: string;
+  body: string;
+  source_url: string;
+  author_id: string;
+  author_name: string | null;
+  created_at: Date | string;
+  language: string | null;
+  links: unknown;
+  connection_id: string;
+  source_type: string;
+  native_user_id: string;
+  source_native_id: string | null;
+  blob_sha256: string;
+  bytes: number | bigint;
+  content_type: string;
+  native_metadata: unknown;
+};
+
+export type ArtifactFamily = {
+  readonly rootArtifactId: string;
+  readonly members: readonly {
+    readonly artifactId: string;
+    readonly title: string;
+    readonly preview: string;
+    readonly sourceUrl: string;
+    readonly contentKind: string;
+    readonly label: 'post' | 'comment' | 'quoted post' | 'repost' | 'repost target' | 'reply context' | 'Article' | 'media' | 'captured page';
+    readonly relation: 'root' | string;
+  }[];
+};
+
+// The memory rows one exact read admits (issue #549). 'current' admits an
+// active memory inside its validity window at the evaluation time, as the
+// search candidate queries do, so a proposed, rejected, superseded or expired
+// memory stays outside retrieval. A list admits a memory in a named state in
+// any window; only the memory module names one. A non-memory row is unaffected.
+export type MemoryReadStates = 'current' | readonly MemoryState[];
+
+function memoryStateCondition(
+  memoryStates: MemoryReadStates,
+  evaluatedAt: string,
+  parameterIndex: number,
+): { readonly sql: string; readonly parameter: string | readonly string[] } {
+  if (memoryStates === 'current') {
+    return {
+      sql: `(memory.artifact_id IS NULL OR (
+      memory.state = 'active' AND memory.valid_from <= $${parameterIndex}::timestamptz
+      AND (memory.valid_until IS NULL OR memory.valid_until > $${parameterIndex}::timestamptz)
+    ))`,
+      parameter: evaluatedAt,
+    };
+  }
+  if (!Array.isArray(memoryStates) || memoryStates.length === 0
+    || memoryStates.some((state) => typeof state !== 'string')) {
+    throw new Error('The memory read states are not valid.');
+  }
+  return {
+    sql: `(memory.artifact_id IS NULL OR memory.state = ANY($${parameterIndex}::text[]))`,
+    parameter: [...memoryStates],
+  };
+}
+
+// The candidate query of one artifact ($1 is its id), or of the artifacts of
+// one list ($1 is the id array) that it returns by id only.
+function readCandidateQuery(
+  requester: RequesterVector,
+  action: AuthorizationAction,
+  evaluatedAt: string,
+  generationId: string,
+  authorization: AuthorizationFacts,
+  target: 'one' | 'list',
+  memoryStates: MemoryReadStates,
+): {
+  readonly sql: string;
+  readonly parameters: readonly (string | number | boolean | readonly string[])[];
+  readonly denied: boolean;
+} {
+  const predicate = buildAuthorizationPredicate(requester, {
+    action,
+    evaluatedAt,
+    currentPolicyEpoch: authorization.currentPolicyEpoch,
+    generationId,
+    grantRevoked: authorization.grantRevoked,
+    dedicatedApprovals: [],
+    combinationLimits: {},
+    parameterOffset: 2,
+  });
+  if (predicate.admitsNothing) {
+    return { sql: 'SELECT NULL WHERE FALSE', parameters: [], denied: true };
+  }
+  const memory = memoryStateCondition(memoryStates, evaluatedAt, 2 + predicate.parameters.length);
+  return {
+    sql: `
+WITH authorized_candidates AS MATERIALIZED (
+  SELECT d.artifact_id, d.document_id, d.title, d.body, d.source_url,
+    v.author_id, v.author_name, v.created_at, v.language, v.links,
+    a.connection_id, a.source_native_id, a.blob_sha256, a.bytes, a.content_type, a.native_metadata,
+    s.source_type, s.native_user_id
+  FROM derived.search_document d
+  JOIN canon.artifact a ON a.artifact_id = d.artifact_id
+  JOIN canon.document_version v ON v.document_id = d.document_id
+  JOIN canon.policy_exposure e ON e.artifact_id = a.artifact_id
+  JOIN canon.source_connection s ON s.connection_id = a.connection_id
+  LEFT JOIN canon.memory_record memory ON memory.artifact_id = a.artifact_id
+  WHERE ${predicate.sql}
+    AND ${memory.sql}
+)
+${target === 'one' ? 'SELECT * FROM authorized_candidates WHERE artifact_id = $1'
+    : 'SELECT artifact_id FROM authorized_candidates WHERE artifact_id = ANY($1::text[])'}`,
+    parameters: [...predicate.parameters, memory.parameter],
+    denied: false,
+  };
+}
+
+function instant(value: Date | string): string {
+  return value instanceof Date ? value.toISOString() : new Date(value).toISOString();
+}
+
+function stringArray(value: unknown): readonly string[] {
+  return Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : [];
+}
+
+function preview(body: string): string {
+  const text = body.replace(/\s+/gu, ' ').trim();
+  return text.length <= 480 ? text : `${text.slice(0, 477).trimEnd()}…`;
+}
+
+function contentKind(metadata: unknown, sourceType: string): string {
+  if (typeof metadata === 'object' && metadata !== null && !Array.isArray(metadata)) {
+    const value = (metadata as Record<string, unknown>).content_kind;
+    if (typeof value === 'string' && value !== '') return value;
+  }
+  return sourceType === 'web' ? 'web_page' : 'x_post';
+}
+
+async function authorizedCandidate(input: {
+  readonly database: DatabaseClient;
+  readonly artifactId: string;
+  readonly action: AuthorizationAction;
+  readonly requester: RequesterVector;
+  readonly evaluatedAt: string;
+  readonly generationId: string;
+  readonly authorization: AuthorizationFacts;
+  readonly memoryStates: MemoryReadStates;
+}): Promise<ReadCandidate | null> {
+  const prepared = readCandidateQuery(
+    input.requester,
+    input.action,
+    input.evaluatedAt,
+    input.generationId,
+    input.authorization,
+    'one',
+    input.memoryStates,
+  );
+  if (prepared.denied) return null;
+  const result = await input.database.query<ReadCandidate>(prepared.sql, [
+    input.artifactId,
+    ...prepared.parameters,
+  ]);
+  return result.rows[0] ?? null;
+}
+
+async function provenanceFor(input: {
+  readonly database: DatabaseClient;
+  readonly artifactId: string;
+  readonly requester: RequesterVector;
+  readonly evaluatedAt: string;
+  readonly generationId: string;
+  readonly authorization: AuthorizationFacts;
+  readonly memoryStates: MemoryReadStates;
+}): Promise<readonly ProvenanceView[]> {
+  const result = await input.database.query<{
+    from_kind: string;
+    from_id: string;
+    to_kind: string;
+    to_id: string;
+    edge_type: string;
+  }>(
+    `SELECT from_kind, from_id, to_kind, to_id, edge_type
+     FROM canon.provenance_edge
+     WHERE (from_kind = 'artifact' AND from_id = $1)
+        OR (to_kind = 'artifact' AND to_id = $1)
+     ORDER BY edge_type, from_kind, from_id`,
+    [input.artifactId],
+  );
+  const visible: ProvenanceView[] = [];
+  for (const edge of result.rows) {
+    const relatedId = edge.from_kind === 'artifact' && edge.from_id !== input.artifactId
+      ? edge.from_id
+      : edge.to_kind === 'artifact' && edge.to_id !== input.artifactId
+        ? edge.to_id
+        : null;
+    if (relatedId !== null && await authorizedCandidate({
+      database: input.database,
+      artifactId: relatedId,
+      action: 'get',
+      requester: input.requester,
+      evaluatedAt: input.evaluatedAt,
+      generationId: input.generationId,
+      authorization: input.authorization,
+      memoryStates: input.memoryStates,
+    }) === null) continue;
+    visible.push({
+      fromKind: edge.from_kind,
+      fromId: edge.from_id,
+      toKind: edge.to_kind,
+      toId: edge.to_id,
+      edgeType: edge.edge_type,
+    });
+  }
+  return visible;
+}
+
+async function historyFor(database: DatabaseClient, artifactId: string): Promise<readonly ArtifactHistoryEntry[]> {
+  const result = await database.query<{
+    seq: number | bigint;
+    type: string;
+    recorded_at: Date | string;
+    valid_from: Date | string;
+    actor_principal: string;
+    hash: string;
+  }>(
+    `SELECT seq, type, recorded_at, valid_from, actor_principal, hash
+     FROM canon.event
+     WHERE payload ->> 'artifact_id' = $1
+        OR COALESCE(payload -> 'affected_artifact_ids', '[]'::jsonb) @> jsonb_build_array($1::text)
+     ORDER BY seq`,
+    [artifactId],
+  );
+  return result.rows.map((row) => ({
+    sequence: BigInt(row.seq).toString(),
+    type: row.type,
+    recordedAt: instant(row.recorded_at),
+    validFrom: instant(row.valid_from),
+    actorPrincipal: row.actor_principal,
+    hash: row.hash,
+  }));
+}
+
+export async function readArtifact(input: {
+  readonly database: DatabaseClient;
+  readonly blobStore: BlobStore;
+  readonly artifactId: string;
+  readonly level: ReadLevel;
+  readonly requester: RequesterVector;
+  readonly evaluatedAt: string;
+  // Absent: 'current'. Only a memory-module read names other states.
+  readonly memoryStates?: MemoryReadStates;
+}): Promise<ArtifactReadResult | null> {
+  const generationId = await activeGenerationId(input.database);
+  if (generationId === null) return null;
+  const authorization = await authorizationFacts(input.database, input.requester);
+  const memoryStates = input.memoryStates ?? 'current';
+  const candidate = await authorizedCandidate({
+    database: input.database,
+    artifactId: input.artifactId,
+    action: 'get',
+    requester: input.requester,
+    evaluatedAt: input.evaluatedAt,
+    generationId,
+    authorization,
+    memoryStates,
+  });
+  if (candidate === null) return null;
+
+  let evidence: ArtifactReadResult['evidence'] = null;
+  if (input.level >= 4) {
+    const blocks = await input.database.query<{
+      block_id: string;
+      document_id: string;
+      ordinal: number;
+      kind: 'paragraph';
+      start_offset: number;
+      end_offset: number;
+      text: string;
+      content_sha256: string;
+      coordinate_unit: 'utf16_code_unit';
+      parser_version: 'akh2-text-v1';
+    }>(
+      `SELECT block_id, document_id, ordinal, kind, start_offset, end_offset,
+        text, content_sha256, coordinate_unit, parser_version
+       FROM canon.evidence_block WHERE document_id = $1 ORDER BY ordinal`,
+      [candidate.document_id],
+    );
+    evidence = {
+      blocks: blocks.rows.map((block) => ({
+        blockId: block.block_id,
+        documentId: block.document_id,
+        ordinal: block.ordinal,
+        kind: block.kind,
+        startOffset: block.start_offset,
+        endOffset: block.end_offset,
+        text: block.text,
+        contentSha256: block.content_sha256,
+        coordinateUnit: block.coordinate_unit,
+        parserVersion: block.parser_version,
+      })),
+      provenance: await provenanceFor({
+        database: input.database,
+        artifactId: input.artifactId,
+        requester: input.requester,
+        evaluatedAt: input.evaluatedAt,
+        generationId,
+        authorization,
+        memoryStates,
+      }),
+      // The event history is released under its own action, as
+      // artifactHistory releases it: a get grant reads no history.
+      history: await authorizedCandidate({
+        database: input.database,
+        artifactId: input.artifactId,
+        action: 'history',
+        requester: input.requester,
+        evaluatedAt: input.evaluatedAt,
+        generationId,
+        authorization,
+        memoryStates,
+      }) === null ? [] : await historyFor(input.database, input.artifactId),
+    };
+  }
+
+  let original: ArtifactReadResult['original'] = null;
+  if (input.level >= 5) {
+    const bytes = await input.blobStore.get(candidate.blob_sha256);
+    if (bytes.byteLength !== Number(candidate.bytes) || sha256Hex(bytes) !== candidate.blob_sha256) {
+      throw new Error('The artifact bytes do not match the canonical hash.');
+    }
+    let encoding: 'utf8' | 'base64' = 'base64';
+    let content = Buffer.from(bytes).toString('base64');
+    try {
+      content = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+      encoding = 'utf8';
+    } catch {
+      // Binary artifacts use base64.
+    }
+    original = {
+      contentType: candidate.content_type,
+      sha256: candidate.blob_sha256,
+      bytes: Number(candidate.bytes),
+      encoding,
+      content,
+    };
+  }
+
+  return {
+    level: input.level,
+    identity: {
+      artifactId: candidate.artifact_id,
+      documentId: candidate.document_id,
+      title: candidate.title,
+      sourceUrl: candidate.source_url,
+      sourceType: candidate.source_type,
+    },
+    preview: input.level >= 1 ? { text: preview(candidate.body) } : null,
+    context: input.level >= 2 ? {
+      authorId: candidate.author_id,
+      authorName: candidate.author_name,
+      createdAt: instant(candidate.created_at),
+      language: candidate.language,
+      links: stringArray(candidate.links),
+      connectionId: candidate.connection_id,
+      nativeUserId: candidate.native_user_id,
+      sourceNativeId: candidate.source_native_id,
+      contentKind: contentKind(candidate.native_metadata, candidate.source_type),
+    } : null,
+    document: input.level >= 3 ? { body: candidate.body } : null,
+    evidence,
+    original,
+  };
+}
+
+// The artifacts of one list that readArtifact returns for the requester, in
+// one candidate query. An unreadable artifact is absent from the set.
+export async function readableArtifactIds(input: {
+  readonly database: DatabaseClient;
+  readonly artifactIds: readonly string[];
+  readonly requester: RequesterVector;
+  readonly evaluatedAt: string;
+  // Absent: 'current'. Only a memory-module call names other states.
+  readonly memoryStates?: MemoryReadStates;
+}): Promise<ReadonlySet<string>> {
+  if (input.artifactIds.length === 0) return new Set();
+  const generationId = await activeGenerationId(input.database);
+  if (generationId === null) return new Set();
+  const prepared = readCandidateQuery(
+    input.requester, 'get', input.evaluatedAt, generationId,
+    await authorizationFacts(input.database, input.requester), 'list', input.memoryStates ?? 'current',
+  );
+  if (prepared.denied) return new Set();
+  const result = await input.database.query<{ artifact_id: string }>(prepared.sql, [
+    [...input.artifactIds],
+    ...prepared.parameters,
+  ]);
+  return new Set(result.rows.map((row) => row.artifact_id));
+}
+
+export async function readArtifactFamily(input: {
+  readonly database: DatabaseClient;
+  readonly artifactId: string;
+  readonly requester: RequesterVector;
+  readonly evaluatedAt: string;
+}): Promise<ArtifactFamily | null> {
+  const generationId = await activeGenerationId(input.database);
+  if (generationId === null) return null;
+  const authorization = await authorizationFacts(input.database, input.requester);
+  const root = await authorizedCandidate({
+    database: input.database, artifactId: input.artifactId, action: 'get',
+    requester: input.requester, evaluatedAt: input.evaluatedAt, generationId, authorization,
+    memoryStates: 'current',
+  });
+  if (root === null) return null;
+  const edges = await input.database.query<{
+    from_id: string; to_id: string; edge_type: string;
+  }>(`SELECT from_id, to_id, edge_type FROM canon.provenance_edge
+      WHERE from_kind = 'artifact' AND to_kind = 'artifact'
+        AND edge_type IN ('quotes', 'reposts', 'replies_to', 'attached_to', 'captured_from')
+      ORDER BY edge_type, from_id, to_id`);
+  const relationById = new Map<string, string>([[input.artifactId, 'root']]);
+  const candidateById = new Map([[input.artifactId, root]]);
+  const refused = new Set<string>();
+  const queue = [input.artifactId];
+  while (queue.length > 0 && relationById.size < 100) {
+    const current = queue.shift();
+    if (current === undefined) break;
+    for (const edge of edges.rows) {
+      const next = edge.from_id === current ? edge.to_id : edge.to_id === current ? edge.from_id : null;
+      if (next === null || relationById.has(next) || refused.has(next)) continue;
+      // A neighbour the requester cannot read is not a member, and the walk
+      // does not continue through it.
+      const candidate = await authorizedCandidate({
+        database: input.database, artifactId: next, action: 'get', requester: input.requester,
+        evaluatedAt: input.evaluatedAt, generationId, authorization, memoryStates: 'current',
+      });
+      if (candidate === null) {
+        refused.add(next);
+        continue;
+      }
+      candidateById.set(next, candidate);
+      relationById.set(next, edge.edge_type);
+      queue.push(next);
+    }
+  }
+  const rootRelation = edges.rows.find((edge) => edge.from_id === input.artifactId
+    && relationById.has(edge.to_id)
+    && ['quotes', 'reposts', 'replies_to'].includes(edge.edge_type))?.edge_type;
+  const members: ArtifactFamily['members'][number][] = [];
+  for (const [artifactId, relation] of relationById) {
+    const candidate = candidateById.get(artifactId);
+    if (candidate === undefined) continue;
+    if (candidate.source_type === 'memory' && artifactId !== input.artifactId) continue;
+    const kind = contentKind(candidate.native_metadata, candidate.source_type);
+    const label: ArtifactFamily['members'][number]['label'] = kind === 'x_article' ? 'Article'
+      : kind === 'x_media' ? 'media'
+        : kind === 'web_page' ? 'captured page'
+          : artifactId === input.artifactId && rootRelation === 'quotes' ? 'comment'
+            : artifactId === input.artifactId && rootRelation === 'reposts' ? 'repost'
+              : relation === 'quotes' ? 'quoted post'
+                : relation === 'reposts' ? 'repost target'
+                  : relation === 'replies_to' ? 'reply context' : 'post';
+    members.push({
+      artifactId, title: candidate.title, preview: preview(candidate.body),
+      sourceUrl: candidate.source_url,
+      contentKind: kind, label, relation,
+    });
+  }
+  members.sort((left, right) => {
+    if (left.artifactId === input.artifactId) return -1;
+    if (right.artifactId === input.artifactId) return 1;
+    const order: Readonly<Record<string, number>> = { x_article: 1, x_post: 2, web_page: 3, x_media: 4 };
+    return (order[left.contentKind] ?? 9) - (order[right.contentKind] ?? 9)
+      || left.artifactId.localeCompare(right.artifactId);
+  });
+  return { rootArtifactId: input.artifactId, members };
+}
+
+export async function explainArtifactAccess(input: {
+  readonly database: DatabaseClient;
+  readonly artifactId: string;
+  readonly requester: RequesterVector;
+  readonly evaluatedAt: string;
+}): Promise<ArtifactAccessExplanation | null> {
+  const generationId = await activeGenerationId(input.database);
+  if (generationId === null) return null;
+  const authorization = await authorizationFacts(input.database, input.requester);
+  const candidate = await authorizedCandidate({
+    database: input.database,
+    artifactId: input.artifactId,
+    action: 'explain',
+    requester: input.requester,
+    evaluatedAt: input.evaluatedAt,
+    generationId,
+    authorization,
+    memoryStates: 'current',
+  });
+  if (candidate === null) return null;
+  return {
+    artifactId: candidate.artifact_id,
+    decision: 'authorized',
+    action: 'explain',
+    policyEpoch: input.requester.policyEpoch.toString(),
+    projectionGenerationId: generationId,
+    factors: [
+      'The requester grant is active.',
+      'The requester has the requested explain action.',
+      'The field clearance includes the artifact classification.',
+      'The artifact is published and is not quarantined or deleted.',
+      'The projection policy version matches the canonical policy version.',
+    ],
+  };
+}
+
+export async function artifactHistory(input: {
+  readonly database: DatabaseClient;
+  readonly artifactId: string;
+  readonly requester: RequesterVector;
+  readonly evaluatedAt: string;
+}): Promise<readonly ArtifactHistoryEntry[] | null> {
+  const generationId = await activeGenerationId(input.database);
+  if (generationId === null) return null;
+  const authorization = await authorizationFacts(input.database, input.requester);
+  const candidate = await authorizedCandidate({
+    database: input.database,
+    artifactId: input.artifactId,
+    action: 'history',
+    requester: input.requester,
+    evaluatedAt: input.evaluatedAt,
+    generationId,
+    authorization,
+    memoryStates: 'current',
+  });
+  return candidate === null ? null : historyFor(input.database, input.artifactId);
+}

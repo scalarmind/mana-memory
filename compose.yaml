@@ -1,0 +1,13 @@
+services:
+  mana:
+    build: .
+    image: mana-local:0.1.0
+    # The port is published on this machine only. Do not change 127.0.0.1.
+    ports:
+      - "127.0.0.1:8765:8765"
+    volumes:
+      - mana-data:/data
+    restart: unless-stopped
+
+volumes:
+  mana-data:

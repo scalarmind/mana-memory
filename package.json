@@ -1,0 +1,27 @@
+{
+  "name": "mana-local",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Mana Local: a memory store for your AI agents, on your machine.",
+  "license": "SEE LICENSE IN LICENSE.md",
+  "type": "module",
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "scripts": {
+    "mana": "node src/cli.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test --test-concurrency=2 \"tests/*.test.ts\"",
+    "check": "npm run typecheck && npm run test"
+  },
+  "dependencies": {
+    "@electric-sql/pglite": "0.5.5",
+    "@electric-sql/pglite-pgvector": "0.0.6",
+    "@modelcontextprotocol/server": "2.3.1",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "22.20.5",
+    "typescript": "5.9.3"
+  }
+}
