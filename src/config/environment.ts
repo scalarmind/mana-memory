@@ -39,6 +39,7 @@ const tenantId: Validator = (value) => (/^[a-z0-9][a-z0-9:._-]{0,127}$/u.test(va
 const flag: Validator = (value) => (value === '1' || value === '0' ? null : 'must be 1 or 0');
 const oneOf = (values: readonly string[]): Validator => (value) => (values.includes(value) ? null : `must be one of ${values.join(', ')}`);
 const absolutePath: Validator = (value) => (value.startsWith('/') ? null : 'must be an absolute path');
+const groupList: Validator = (value) => (value.split(',').some((entry) => entry.trim() === '') ? 'must list group names without an empty entry' : null);
 const email: Validator = (value) => (/^[^\s@]+@[^\s@]+\.[^\s@]+$/u.test(value) ? null : 'must be an email address');
 
 // The closed catalog. A key that appears in the repository but not here is a
@@ -52,6 +53,9 @@ export const ENVIRONMENT_CATALOG: Readonly<Record<string, Validator>> = Object.f
   MANA_DEMO_TENANT_ID: tenantId,
   MANA_BLOB_URL: s3OrFileUrl,
   MANA_APPLY_MIGRATIONS: flag,
+  // Company edition (step 3): unset is cloud; company reads the licence file.
+  MANA_EDITION: oneOf(['cloud', 'company']),
+  MANA_LICENCE_FILE: absolutePath,
   // Hosted MCP surface
   MANA_MCP_RESOURCE_URL: httpsUrl,
   MANA_OAUTH_AUTHORIZATION_SERVER: httpsUrl,
@@ -60,6 +64,13 @@ export const ENVIRONMENT_CATALOG: Readonly<Record<string, Validator>> = Object.f
   MANA_CLERK_ISSUER: httpsUrl,
   MANA_CLERK_CLIENT_ID: nonEmpty,
   MANA_ONBOARDING_ENABLED: flag,
+  // A company's own OIDC provider in place of Clerk (company edition, #1102).
+  MANA_OIDC_ISSUER: httpsUrl,
+  MANA_OIDC_AUDIENCE: nonEmpty,
+  MANA_OIDC_GROUPS_CLAIM: nonEmpty,
+  // Exact group names, comma-separated: members are required, admins optional.
+  MANA_OIDC_MEMBER_GROUPS: groupList,
+  MANA_OIDC_ADMIN_GROUPS: groupList,
   // The Svix signing secret of the Clerk Billing webhook (Move 91).
   MANA_CLERK_WEBHOOK_SECRET: (value) => (/^whsec_[A-Za-z0-9+/=_-]{16,}$/u.test(value) ? null : 'must be a whsec_ signing secret'),
   MANA_CLERK_MEMBERSHIP_WEBHOOK_SECRET: (value) => (/^whsec_[A-Za-z0-9+/=_-]{16,}$/u.test(value) ? null : 'must be a whsec_ signing secret'),
@@ -96,7 +107,7 @@ export const ENVIRONMENT_CATALOG: Readonly<Record<string, Validator>> = Object.f
   MANA_LEDGER_CHECK_BUCKET: (value) => (/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/u.test(value) ? null : 'must be a bucket name'),
   MANA_LEDGER_CHECK_ENVIRONMENT: oneOf(['dev', 'prod']),
   // Model providers
-  MANA_MODEL_PROVIDER: oneOf(['ollama', 'lmstudio', 'bedrock']),
+  MANA_MODEL_PROVIDER: oneOf(['ollama', 'lmstudio', 'bedrock', 'remote']),
   MANA_OLLAMA_URL: httpUrl,
   MANA_OLLAMA_CHAT_MODEL: nonEmpty,
   MANA_OLLAMA_EMBED_MODEL: nonEmpty,
@@ -107,6 +118,12 @@ export const ENVIRONMENT_CATALOG: Readonly<Record<string, Validator>> = Object.f
   MANA_BEDROCK_REGION: nonEmpty,
   MANA_BEDROCK_CHAT_MODEL: nonEmpty,
   MANA_BEDROCK_EMBED_MODEL: nonEmpty,
+  // Company edition step 2: the operator's gateway behind an exact host list.
+  MANA_MODEL_REMOTE_URL: httpsUrl,
+  MANA_MODEL_REMOTE_ALLOWED_HOSTS: nonEmpty,
+  MANA_MODEL_REMOTE_MODEL: nonEmpty,
+  MANA_MODEL_REMOTE_EMBED_MODEL: nonEmpty,
+  MANA_MODEL_REMOTE_TOKEN_FILE: absolutePath,
   // Judgment model (JEV-01, Move 161). Off when the provider is unset. The
   // cross-key rules below refuse a half-configured provider.
   MANA_JUDGMENT_PROVIDER: oneOf(['typesafe', 'structured']),
@@ -185,9 +202,24 @@ export function environmentIssues(environment: Readonly<Record<string, string | 
   if (judgmentProvider === 'structured' && !isSet('MANA_MODEL_PROVIDER')) {
     issues.push({ key: 'MANA_MODEL_PROVIDER', reason: 'invalid', detail: 'must be set when MANA_JUDGMENT_PROVIDER is structured' });
   }
+  if ((environment.MANA_MODEL_PROVIDER ?? '').trim() === 'remote') {
+    for (const key of ['MANA_MODEL_REMOTE_URL', 'MANA_MODEL_REMOTE_ALLOWED_HOSTS', 'MANA_MODEL_REMOTE_MODEL', 'MANA_MODEL_REMOTE_TOKEN_FILE']) {
+      if (!isSet(key)) issues.push({ key, reason: 'invalid', detail: 'must be set when MANA_MODEL_PROVIDER is remote' });
+    }
+  }
   // A witness bucket with no environment cannot check a record's environment.
   if (isSet('MANA_LEDGER_CHECK_BUCKET') && !isSet('MANA_LEDGER_CHECK_ENVIRONMENT')) {
     issues.push({ key: 'MANA_LEDGER_CHECK_ENVIRONMENT', reason: 'invalid', detail: 'must be set when MANA_LEDGER_CHECK_BUCKET is set' });
+  }
+  // One sign-in provider for each process: all OIDC keys or none, never with Clerk.
+  const oidcKeys = ['MANA_OIDC_ISSUER', 'MANA_OIDC_AUDIENCE', 'MANA_OIDC_GROUPS_CLAIM', 'MANA_OIDC_MEMBER_GROUPS'];
+  if ([...oidcKeys, 'MANA_OIDC_ADMIN_GROUPS'].some(isSet)) {
+    for (const key of oidcKeys.filter((name) => !isSet(name))) {
+      issues.push({ key, reason: 'invalid', detail: 'must be set with the other MANA_OIDC_* keys' });
+    }
+    for (const key of ['MANA_CLERK_ISSUER', 'MANA_CLERK_CLIENT_ID'].filter(isSet)) {
+      issues.push({ key, reason: 'invalid', detail: 'must not be set with the MANA_OIDC_* keys' });
+    }
   }
   return issues.sort((a, b) => a.key.localeCompare(b.key));
 }

@@ -43,9 +43,10 @@ export const PROJECTION_CLASSES: Readonly<Record<ProjectionClass, readonly strin
   // projected row reads; the archive of its revision is an `object_archived`
   // event of its own (slice W5c, with the local sync of the property test).
   neutral: [
-    'index_rebuilt', 'mcp_session_opened', 'model_call_metered', 'answer_metered',
+    'index_rebuilt', 'mcp_session_opened', 'model_call_metered', 'answer_metered', 'model_content_sent',
     'token_issued', 'token_revoked',
     'oauth_client_registered', 'oauth_code_issued', 'oauth_refresh_issued', 'oauth_refresh_rotated',
+    'oauth_refresh_reaccepted', 'oauth_refresh_reaccept_undone',
     'oauth_refresh_reuse_revoked', 'oauth_refresh_revoked', 'oauth_subject_binding_created',
     'oauth_subject_binding_revoked', 'oauth_subject_binding_rebound', 'oauth_subject_binding_role_event', 'oauth_client_approved',
     'oauth_client_approval_revoked', 'oauth_client_pruned',

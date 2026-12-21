@@ -297,7 +297,7 @@ export async function verifyStoredLedger(database: DatabaseClient): Promise<bool
 // hold its tenant again at a fallback to this walk. The tolerant walk
 // already passes the link that a link exception names.
 export async function walkStoredLedger(database: DatabaseClient, tenant?: string, exceptions: readonly ChainException[] = []): Promise<
-  | { readonly ok: true; readonly events: number; readonly head: ChainHead | null }
+  | { readonly ok: true; readonly events: number; readonly head: ChainHead | null; readonly last: ChainHead | null }
   | { readonly ok: false; readonly brokenAt: bigint; readonly rule: ChainRule }
 > {
   const excused = new Map(exceptions.filter((one) => one.rule === 'hash').map((one) => [one.sequence, one]));
@@ -307,10 +307,42 @@ export async function walkStoredLedger(database: DatabaseClient, tenant?: string
       && held.content === storedEventDigest({ ...event, canonicalFormVersion: version });
   };
   const result = await database.query<EventRow & { tenant_id?: string }>('SELECT * FROM canon.event ORDER BY seq');
+  return walkLedgerRows(result.rows, tenant, hashExcused);
+}
+
+// The tolerant walk of the events after one verified event (owner,
+// 2026-12-10, #907): the first row must be that event, with its hash, and
+// each later row passes the rules of walkStoredLedger. A link to an event at
+// or before the anchor names an earlier event, so the segment needs no older
+// row. An anchor that no row holds with its hash is 'anchor'.
+export async function walkStoredLedgerAfter(database: DatabaseClient, anchor: ChainHead): Promise<
+  | { readonly ok: true; readonly events: number; readonly last: ChainHead }
+  | { readonly ok: false; readonly brokenAt: bigint; readonly rule: ChainRule | 'anchor' }
+> {
+  const result = await database.query<EventRow & { tenant_id?: string }>(
+    'SELECT * FROM canon.event WHERE seq >= $1 ORDER BY seq', [anchor.sequence.toString()],
+  );
+  const first = result.rows[0];
+  if (first === undefined || BigInt(first.seq) !== anchor.sequence || first.hash !== anchor.hash) {
+    return { ok: false, brokenAt: anchor.sequence, rule: 'anchor' };
+  }
+  const walked = walkLedgerRows(result.rows.slice(1), undefined, () => false);
+  if (!walked.ok) return walked;
+  return { ok: true, events: walked.events, last: walked.last ?? anchor };
+}
+
+function walkLedgerRows(
+  rows: readonly (EventRow & { tenant_id?: string })[],
+  tenant: string | undefined,
+  hashExcused: (event: SealedEvent, version: number) => boolean,
+):
+  | { readonly ok: true; readonly events: number; readonly head: ChainHead | null; readonly last: ChainHead | null }
+  | { readonly ok: false; readonly brokenAt: bigint; readonly rule: ChainRule } {
   const sequenceByHash = new Map<string, bigint>();
   let previousSequence: bigint | null = null;
   let head: ChainHead | null = null;
-  for (const row of result.rows) {
+  let last: ChainHead | null = null;
+  for (const row of rows) {
     let event: SealedEvent;
     try {
       event = eventFromRow(row);
@@ -336,8 +368,9 @@ export async function walkStoredLedger(database: DatabaseClient, tenant?: string
     sequenceByHash.set(event.hash, event.sequence);
     previousSequence = event.sequence;
     if (tenant !== undefined && row.tenant_id === tenant) head = { sequence: event.sequence, hash: event.hash };
+    last = { sequence: event.sequence, hash: event.hash };
   }
-  return { ok: true, events: result.rows.length, head };
+  return { ok: true, events: rows.length, head, last };
 }
 
 // What the strict walk of one tenant found: a chain rule that an event

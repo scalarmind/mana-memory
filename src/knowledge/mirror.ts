@@ -140,7 +140,21 @@ export function renderMirror(input: {
   readonly omitted?: number;
   readonly unread?: number;
 }): readonly MirrorFile[] {
-  const files: MirrorFile[] = [{ path: 'README.md', content: readme(input.omitted ?? 0, input.unread ?? 0) }];
+  return assembleMirror([renderMirrorReadme(input.omitted ?? 0, input.unread ?? 0), ...renderMirrorEntries(input)]);
+}
+
+// Issue #908, step 3.3: an export in slices renders the entries of each slice
+// and the README last, when the counts are known. The pieces are the pieces
+// of renderMirror, so a sliced archive and a one-shot archive are one tree.
+export function renderMirrorReadme(omitted: number, unread: number): MirrorFile {
+  return { path: 'README.md', content: readme(omitted, unread) };
+}
+
+export function renderMirrorEntries(input: {
+  readonly memories: readonly MirrorMemory[];
+  readonly records: readonly MirrorRecord[];
+}): readonly MirrorFile[] {
+  const files: MirrorFile[] = [];
   for (const memory of input.memories) {
     if (memory.classification === 'restricted') continue;
     const file = memoryFile(memory);
@@ -150,10 +164,47 @@ export function renderMirror(input: {
     const file = recordFile(record);
     if (file !== null) files.push(file);
   }
+  return files;
+}
+
+export function assembleMirror(files: readonly MirrorFile[]): readonly MirrorFile[] {
   // One file per path: the newest observation wins when two memories share
   // a key (a superseded row the listing still returned).
   const byPath = new Map<string, MirrorFile>();
   for (const file of files) byPath.set(file.path, file);
   // Code-point order, not locale order, so the list is the same on every machine.
   return [...byPath.values()].sort((left, right) => (left.path < right.path ? -1 : left.path > right.path ? 1 : 0));
+}
+
+// The manifest lists the paths one export wrote, so a later export removes
+// only those paths and never a file that a person put in the directory.
+export const MIRROR_MANIFEST = '.mana-mirror.json';
+
+export function renderMirrorManifest(paths: readonly string[]): string {
+  return `${JSON.stringify({ version: 1, files: [...paths].sort() }, null, 2)}\n`;
+}
+
+export function parseMirrorManifest(text: string): readonly string[] {
+  let value: unknown;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    throw new Error(`The mirror manifest ${MIRROR_MANIFEST} is not valid JSON.`);
+  }
+  const shape = value as { version?: unknown; files?: unknown } | null;
+  if (typeof shape !== 'object' || shape === null || shape.version !== 1 || !Array.isArray(shape.files)
+    || !shape.files.every((path) => typeof path === 'string' && path.length > 0)) {
+    throw new Error(`The mirror manifest ${MIRROR_MANIFEST} has an unknown shape.`);
+  }
+  for (const path of shape.files as string[]) {
+    if (path.startsWith('/') || /^[A-Za-z]:/u.test(path) || path.includes('\\') || path.split('/').some((part) => part === '..' || part === '.' || part === '')) {
+      throw new Error(`The mirror manifest ${MIRROR_MANIFEST} lists the path ${path}, which is not a relative path inside the directory.`);
+    }
+  }
+  return shape.files as string[];
+}
+
+export function staleMirrorPaths(previous: readonly string[], current: readonly string[]): readonly string[] {
+  const keep = new Set(current);
+  return previous.filter((path) => !keep.has(path));
 }

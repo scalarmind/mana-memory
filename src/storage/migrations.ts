@@ -2256,6 +2256,100 @@ CREATE UNIQUE INDEX one_active_memory_key
 `,
 };
 
+export const memoryCreatorRecent: Migration = {
+  id: '077_memory_creator_recent',
+  // Issue #907, step 6. The duplicate check of a memory write reads the
+  // writer's most recent active memories (DUPLICATE_CHECK_WINDOW), newest
+  // first; this index serves that read without a scan of the writer's store.
+  up: `
+CREATE INDEX memory_record_creator_recent
+  ON canon.memory_record(creator_principal, created_seq DESC)
+  WHERE state = 'active';
+`,
+};
+
+export const oauthRefreshSuccessor: Migration = {
+  id: '078_oauth_refresh_successor',
+  // Issue #224. parent_hash links a rotated refresh token to the token it
+  // replaced. reaccepted_at records the one re-acceptance of a consumed token
+  // whose successor was never used, after a lost response. A row from before
+  // this migration has no parent, so its token is never re-accepted.
+  up: `
+ALTER TABLE canon.oauth_refresh_token
+  ADD COLUMN parent_hash text CHECK (parent_hash IS NULL OR parent_hash ~ '^[0-9a-f]{64}$'),
+  ADD COLUMN reaccepted_at timestamptz;
+CREATE INDEX oauth_refresh_token_parent ON canon.oauth_refresh_token(parent_hash)
+  WHERE parent_hash IS NOT NULL;
+`,
+};
+
+export const oauthRefreshReacceptEvents: Migration = {
+  id: '079_oauth_refresh_reaccept_events',
+  // Issue #224, review of #965. A re-acceptance of a consumed refresh token
+  // and the undo of a failed one each append one ledger event in their own
+  // transaction, so each change of reaccepted_at and of the successor is
+  // recorded.
+  up: `
+INSERT INTO canon.event_type(type) VALUES
+  ('oauth_refresh_reaccepted'), ('oauth_refresh_reaccept_undone')
+ON CONFLICT DO NOTHING;
+`,
+};
+
+export const embeddingCacheRemote: Migration = {
+  id: '081_embedding_cache_remote',
+  // Company edition step 2 (2026-12-19); 081 because open #1092 holds 080.
+  // The operator's gateway is a fourth provider; its model column holds the
+  // model at the gateway host and base path.
+  up: `
+ALTER TABLE derived.query_embedding_cache DROP CONSTRAINT query_embedding_cache_provider_id_check;
+ALTER TABLE derived.query_embedding_cache
+  ADD CONSTRAINT query_embedding_cache_provider_id_check CHECK (provider_id IN ('ollama', 'lmstudio', 'bedrock', 'remote'));
+`,
+};
+
+export const skillPartOpenPaths: Migration = {
+  id: '082_skill_part_open_paths',
+  // Issue #1129. A skill part is any safe relative path, as in the Agent
+  // Skills layout (templates/, examples/, root files, nested folders), and
+  // holds at most 8 MiB. Every row of 049 satisfies the wider checks, so no
+  // row and no version digest changes.
+  up: `
+ALTER TABLE canon.skill_part DROP CONSTRAINT skill_part_path_check;
+ALTER TABLE canon.skill_part DROP CONSTRAINT skill_part_byte_length_check;
+ALTER TABLE canon.skill_part ADD CONSTRAINT skill_part_path_check CHECK (
+  char_length(path) <= 500 AND path ~ '^[A-Za-z0-9_][A-Za-z0-9._/-]*$'
+  AND path !~ '(//|/\\.|/$)' AND path <> 'SKILL.md');
+ALTER TABLE canon.skill_part ADD CONSTRAINT skill_part_byte_length_check CHECK (byte_length BETWEEN 0 AND 8388608);
+`,
+};
+
+export const eventLookupIndexes: Migration = {
+  id: '083_event_lookup_indexes',
+  // Issue #1130, from the scale benchmark of 2026-12-19 (#907). Each write
+  // counts the policy_epoch_advanced events, and the history of an artifact
+  // reads its events by payload artifact_id or affected_artifact_ids. Both
+  // read every event without these indexes (a projected 4 s history read at
+  // 1M events). The migration writes no row of canon.event. The index build
+  // reads the whole table and holds a SHARE lock on it, so every append
+  // waits until the build ends.
+  up: `
+CREATE INDEX event_by_type ON canon.event(type);
+CREATE INDEX event_artifact_id ON canon.event((payload->>'artifact_id'));
+CREATE INDEX event_affected_artifacts ON canon.event USING gin ((payload->'affected_artifact_ids') jsonb_path_ops);
+`,
+};
+
+export const modelContentSent: Migration = {
+  id: '084_model_content_sent',
+  // Company edition step 2 (2026-12-19): one ledger line per send of content
+  // to the operator's remote model gateway, with no content in it. 084
+  // because open #1131 holds 082 and open #1138 holds 083.
+  up: `
+INSERT INTO canon.event_type(type) VALUES ('model_content_sent') ON CONFLICT DO NOTHING;
+`,
+};
+
 export const CANONICAL_MIGRATIONS: readonly Migration[] = [
   canonicalFoundation,
   derivedSearch,
@@ -2332,4 +2426,11 @@ export const CANONICAL_MIGRATIONS: readonly Migration[] = [
   oauthCodeFamily,
   oauthCodeReplayed,
   tenantMemoryKey,
+  memoryCreatorRecent,
+  oauthRefreshSuccessor,
+  oauthRefreshReacceptEvents,
+  embeddingCacheRemote,
+  skillPartOpenPaths,
+  eventLookupIndexes,
+  modelContentSent,
 ];

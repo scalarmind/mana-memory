@@ -4,6 +4,7 @@ import { link, open, readFile, rename, stat, unlink } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { CANONICAL_MIGRATIONS, type Migration } from './migrations.ts';
 import { rebuildContextProjection } from '../context/projection.ts';
+import { storeOpenElsewhereMessage } from './store-lock-message.ts';
 
 export type QueryResult<T> = { readonly rows: T[] };
 
@@ -119,6 +120,15 @@ export function useDefaultCommitCheck(check: CommitCheck | null): void {
   defaultCommitCheck = check;
 }
 
+// The refusal of a read-only process (company edition with a missing, bad
+// or lapsed licence). It runs in every changing transaction, inside a scope
+// too, before the ledger check; null removes it.
+let writeRefusal: ((types: ReadonlySet<string>) => void) | null = null;
+
+export function useWriteRefusal(refusal: ((types: ReadonlySet<string>) => void) | null): void {
+  writeRefusal = refusal;
+}
+
 function activeCommitCheck(): CommitCheck | null {
   const scoped = commitChecks.getStore();
   if (scoped === NO_CHECK) return null;
@@ -136,9 +146,10 @@ export async function prepareCommitCheck(): Promise<void> {
 // Each engine calls this after the caller's last statement and before COMMIT.
 export async function runCommitCheck(transaction: DatabaseTransaction): Promise<void> {
   if (!changingTransactions.has(transaction)) return;
+  const held = appended.get(transaction);
+  writeRefusal?.(held?.types ?? new Set());
   const check = activeCommitCheck();
   if (check === null) return;
-  const held = appended.get(transaction);
   await check.beforeCommit(transaction, { tenant: held?.tenant ?? null, types: held?.types ?? new Set() });
 }
 
@@ -320,25 +331,39 @@ async function linkStateLock(lockPath: string, token: string): Promise<void> {
   }
 }
 
-async function stateLockIsHeld(lockPath: string): Promise<boolean> {
+// The store is open in another process, which holds its lock. Every entry
+// point names it with one sentence instead of a generic failure.
+export class StoreOpenElsewhere extends Error {
+  override readonly name = 'StoreOpenElsewhere';
+  readonly code = 'STORE_OPEN_ELSEWHERE';
+  readonly pid: number | null;
+  constructor(pid: number | null) {
+    super(storeOpenElsewhereMessage(pid));
+    this.pid = pid;
+  }
+}
+
+// The holder of a lock: undefined when the lock is free, else its pid, or
+// null when the lock names none.
+async function stateLockHolder(lockPath: string): Promise<{ readonly pid: number | null } | undefined> {
   let held: string;
   try {
     held = await readFile(lockPath, 'utf8');
   } catch (error) {
     // Only an absent lock is free; an unreadable lock has an owner we cannot verify.
-    return errorCode(error) !== 'ENOENT';
+    return errorCode(error) === 'ENOENT' ? undefined : { pid: null };
   }
   const pid = /^([1-9]\d*):/u.exec(held)?.[1];
   if (pid === undefined) {
     const info = await stat(lockPath).catch(() => undefined);
-    return info !== undefined && Date.now() - info.mtimeMs < STALE_LOCK_MS;
+    return info !== undefined && Date.now() - info.mtimeMs < STALE_LOCK_MS ? { pid: null } : undefined;
   }
   try {
     process.kill(Number(pid), 0);
-    return true;
+    return { pid: Number(pid) };
   } catch (error) {
     // ESRCH proves the owner is gone; EPERM and any other code leave it alive or unknown.
-    return errorCode(error) !== 'ESRCH';
+    return errorCode(error) === 'ESRCH' ? undefined : { pid: Number(pid) };
   }
 }
 
@@ -351,9 +376,8 @@ async function acquireStateLock(path: string): Promise<StateLock> {
       return { path: lockPath, token };
     } catch (error) {
       if (errorCode(error) !== 'EEXIST') throw error;
-      if (await stateLockIsHeld(lockPath)) {
-        throw new Error('The Mana state directory is already open in another process.');
-      }
+      const holder = await stateLockHolder(lockPath);
+      if (holder !== undefined) throw new StoreOpenElsewhere(holder.pid);
       const stalePath = `${lockPath}.stale.${randomUUID()}`;
       try {
         await rename(lockPath, stalePath);
@@ -442,9 +466,9 @@ async function openDatabaseDirect(target: string, tenantId: string): Promise<Dat
     await releaseStateLock(lock);
     throw error;
   }
-  const database = withTransactionOptions(new PGlite(target, {
+  const database = soleOwner(withTransactionOptions(new PGlite(target, {
     extensions: { vector }, ...(loadDataDir === undefined ? {} : { loadDataDir }),
-  }));
+  })));
   try {
     await database.waitReady;
     // The session tenant feeds the fail-closed tenant_id column default.
@@ -470,14 +494,30 @@ async function openDatabaseDirect(target: string, tenantId: string): Promise<Dat
   }
 }
 
+// The handles of a PGlite store that this process owns alone: one instance
+// runs one transaction at a time, and the state lock keeps every other
+// process out. The local ledger checkpoint holds only for these.
+const soleOwnerHandles = new WeakSet<object>();
+
+export function ownsStoreAlone(database: object): boolean {
+  return soleOwnerHandles.has(database);
+}
+
+function soleOwner<T extends object>(database: T): T {
+  soleOwnerHandles.add(database);
+  return database;
+}
+
 function databaseLease(database: DatabaseHandle): DatabaseHandle {
-  return new Proxy(database, {
+  const lease = new Proxy(database, {
     get(target, property) {
       if (property === 'close') return async () => undefined;
       const value = Reflect.get(target, property, target) as unknown;
       return typeof value === 'function' ? value.bind(target) : value;
     },
   });
+  if (soleOwnerHandles.has(database)) soleOwnerHandles.add(lease);
+  return lease;
 }
 
 function databaseKey(target: string): string {
@@ -532,7 +572,7 @@ export async function createDatabaseRuntime(target: string, tenantId: string = L
 export async function openMemoryDatabase(tenantId: string = LOCAL_TENANT_ID): Promise<DatabaseHandle> {
   const { PGlite, vector } = await pgliteModule();
   const loadDataDir = await memoryTemplate(tenantId);
-  const database = withTransactionOptions(new PGlite({ extensions: { vector }, loadDataDir }));
+  const database = soleOwner(withTransactionOptions(new PGlite({ extensions: { vector }, loadDataDir })));
   await database.waitReady;
   await database.query("SELECT set_config('app.tenant_id', $1, false)", [tenantId]);
   await applyMigrations(database);

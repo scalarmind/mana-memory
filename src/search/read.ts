@@ -180,7 +180,8 @@ WITH authorized_candidates AS MATERIALIZED (
   JOIN canon.policy_exposure e ON e.artifact_id = a.artifact_id
   JOIN canon.source_connection s ON s.connection_id = a.connection_id
   LEFT JOIN canon.memory_record memory ON memory.artifact_id = a.artifact_id
-  WHERE ${predicate.sql}
+  WHERE ${target === 'one' ? 'd.artifact_id = $1' : 'd.artifact_id = ANY($1::text[])'}
+    AND ${predicate.sql}
     AND ${memory.sql}
 )
 ${target === 'one' ? 'SELECT * FROM authorized_candidates WHERE artifact_id = $1'
@@ -289,6 +290,15 @@ async function provenanceFor(input: {
   return visible;
 }
 
+// The events of one artifact. The bare expressions match the indexes
+// event_artifact_id and event_affected_artifacts (#1130); a row with no
+// affected_artifact_ids array gives null, which is no match.
+export const ARTIFACT_HISTORY_SQL = `SELECT seq, type, recorded_at, valid_from, actor_principal, hash
+     FROM canon.event
+     WHERE payload ->> 'artifact_id' = $1
+        OR payload -> 'affected_artifact_ids' @> jsonb_build_array($1::text)
+     ORDER BY seq`;
+
 async function historyFor(database: DatabaseClient, artifactId: string): Promise<readonly ArtifactHistoryEntry[]> {
   const result = await database.query<{
     seq: number | bigint;
@@ -298,11 +308,7 @@ async function historyFor(database: DatabaseClient, artifactId: string): Promise
     actor_principal: string;
     hash: string;
   }>(
-    `SELECT seq, type, recorded_at, valid_from, actor_principal, hash
-     FROM canon.event
-     WHERE payload ->> 'artifact_id' = $1
-        OR COALESCE(payload -> 'affected_artifact_ids', '[]'::jsonb) @> jsonb_build_array($1::text)
-     ORDER BY seq`,
+    ARTIFACT_HISTORY_SQL,
     [artifactId],
   );
   return result.rows.map((row) => ({

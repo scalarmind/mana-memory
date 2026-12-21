@@ -1,7 +1,7 @@
 services:
   mana:
     build: .
-    image: mana-memory:0.2.0
+    image: mana-memory:0.3.0
     # The port is published on this machine only. Do not change 127.0.0.1.
     ports:
       - "127.0.0.1:8765:8765"

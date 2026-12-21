@@ -3,7 +3,8 @@
 // needs the hosted service answers with EDITION_GAP_MESSAGE.
 import { join } from 'node:path';
 import { listCurrentSkillVersions, readCurrentSkillVersion, readSkillParts, skillVersionShaHistory } from './knowledge/skills.ts';
-import { SKILL_BODY_PATH, type SkillPartClass, type SkillPartFile } from './knowledge/skill-bundle.ts';
+import { effectiveSkillPartClass, SKILL_BODY_PATH, type SkillPartClass, type SkillPartFile } from './knowledge/skill-bundle.ts';
+import type { BuiltSkillManifest, SkillBundleFile } from './knowledge/skill-archive.ts';
 import { skillDescription, skillHostedAt, skillReferenceCard, type SkillRosterEntry } from './knowledge/skill-roster.ts';
 import { heldRuntimeTenant } from './storage/database.ts';
 import { admitBatch, batchReason, batchRefusal } from './memory/batch.ts';
@@ -33,12 +34,12 @@ import { assembleContextPack, type ContextPack } from './search/context-pack.ts'
 import { retrievalTrace, type RetrievalTrace } from './search/trace.ts';
 import { admitContext, type AdmissionMode } from './search/admission.ts';
 import { createBlobStore, type BlobStore } from './storage/blob-store.ts';
-import { dismissExplicitMemory, explainExplicitMemory, listExplicitMemories, recordExplicitMemory, recordInteractionMemory, type ExplicitMemoryExplanation, type ExplicitMemoryResult, type InteractionMemoryResult, type ExplicitMemoryView, type MemoryState, type MemoryType } from './memory/explicit.ts';
+import { dismissExplicitMemory, explainExplicitMemory, listAllExplicitMemories, listExplicitMemories, recordExplicitMemory, recordInteractionMemory, type ExplicitMemoryExplanation, type ExplicitMemoryResult, type InteractionMemoryResult, type ExplicitMemoryView, type MemoryState, type MemoryType } from './memory/explicit.ts';
 import type { JudgmentDeps } from './judgment/runner.ts';
 import type { SearchJudgment } from './search/judged.ts';
 import { recordGovernedSkill, SKILL_MAXIMUM_BYTES, type GovernedSkillVersion } from './knowledge/skills.ts';
 import { openDatabase, type DatabaseClient, type DatabaseHandle } from './storage/database.ts';
-import { authorizeSourceConnection, registerSourceConnection, sessionTenant } from './storage/repository.ts';
+import { authorizeSourceConnection, registerSourceConnection, sessionTenant, walkStoredLedger } from './storage/repository.ts';
 import { assertPrivateStateDirectory, initializeStateDirectory, type StatePaths } from './storage/state-directory.ts';
 import { notDeleted } from './storage/tombstone.ts';
 import { EditionGap } from './mcp/edition-gap.ts';
@@ -606,6 +607,31 @@ export async function listMemoriesMana(input: {
   });
 }
 
+// Every active memory of one key or key prefix, through the paged scan, so a
+// standing family past one list page is read whole. `complete` is false when
+// the scan stops at its page limit.
+export async function listAllMemoriesMana(input: {
+  readonly stateDirectory: string;
+  readonly requester?: RequesterVector;
+  readonly memoryKey?: string;
+  readonly memoryKeyPrefix?: string;
+  readonly now?: string;
+  readonly collectionIds?: readonly string[];
+}): Promise<{ readonly memories: readonly ExplicitMemoryView[]; readonly complete: boolean }> {
+  return withDatabase(input.stateDirectory, async (database, paths) => {
+    const now = input.now ?? new Date().toISOString();
+    return await listAllExplicitMemories({
+      database,
+      blobStore: await createBlobStore(paths),
+      requester: await operationRequester(database, input.requester, now),
+      now,
+      ...(input.memoryKey === undefined ? {} : { memoryKey: input.memoryKey }),
+      ...(input.memoryKeyPrefix === undefined ? {} : { memoryKeyPrefix: input.memoryKeyPrefix }),
+      ...(input.collectionIds === undefined ? {} : { collectionIds: input.collectionIds }),
+    });
+  });
+}
+
 export async function explainMemoryMana(input: {
   readonly stateDirectory: string;
   readonly artifactId: string;
@@ -754,8 +780,9 @@ export async function skillRosterMana(input: {
       entries.push({
         skillKey: version.skillKey, artifactId: version.artifactId,
         description: skillDescription(read.document.body),
-        parts: (await readSkillParts(database, version.skillVersionId)).map((part) => ({ path: part.path, partClass: part.partClass })),
+        parts: (await readSkillParts(database, version.skillVersionId)).map((part) => ({ path: part.path, partClass: effectiveSkillPartClass(part.path, part.partClass) })),
         ...(hostedAt === null ? {} : { hostedAt }),
+        ...(isOrganizationSkill(version) ? { organization: true } : {}),
       });
     }
     return entries;
@@ -791,6 +818,8 @@ export async function skillBundleReadMana(input: {
   readonly stateDirectory: string;
   readonly skillKey: string;
   readonly path?: string;
+  // Refuse any skill the organization did not write, before its body is read.
+  readonly organizationOnly?: boolean;
   readonly requester?: RequesterVector;
   readonly now?: string;
 }): Promise<SkillBodyRead | SkillPartRead | null> {
@@ -800,6 +829,7 @@ export async function skillBundleReadMana(input: {
     const blobStore = await createBlobStore(paths);
     const version = await readCurrentSkillVersion(database, input.skillKey, 'reference');
     if (version?.skillVersionId == null) return null;
+    if (input.organizationOnly === true && !isOrganizationSkill(version)) return null;
     const read = await readArtifact({ database, blobStore, artifactId: version.artifactId, level: 3, requester, evaluatedAt: now });
     if (read?.document == null) return null;
     const parts = await readSkillParts(database, version.skillVersionId);
@@ -809,7 +839,7 @@ export async function skillBundleReadMana(input: {
         upstreamUrl: version.upstreamUrl, upstreamRevision: version.upstreamRevision,
         contentSha256: version.contentSha256, body: read.document.body,
         ...(skillHostedAt(read.document.body) === null ? {} : { hostedAt: skillHostedAt(read.document.body) as string }),
-        parts: parts.map((part) => ({ path: part.path, partClass: part.partClass, byteLength: part.byteLength })),
+        parts: parts.map((part) => ({ path: part.path, partClass: effectiveSkillPartClass(part.path, part.partClass), byteLength: part.byteLength })),
       };
     }
     const part = parts.find((item) => item.path === input.path);
@@ -819,11 +849,11 @@ export async function skillBundleReadMana(input: {
     let text: string | null = null;
     try { text = new TextDecoder('utf-8', { fatal: true }).decode(bytes); } catch { text = null; }
     return {
-      skillKey: version.skillKey, artifactId: version.artifactId, path: part.path, partClass: part.partClass,
+      skillKey: version.skillKey, artifactId: version.artifactId, path: part.path, partClass: effectiveSkillPartClass(part.path, part.partClass),
       byteLength: part.byteLength, contentSha256: part.contentSha256,
       encoding: text === null ? 'base64' : 'utf8',
       content: text ?? Buffer.from(bytes).toString('base64'),
-      ...(part.partClass === 'executable' ? { notice: EXECUTABLE_PART_NOTICE } : {}),
+      ...(effectiveSkillPartClass(part.path, part.partClass) === 'executable' ? { notice: EXECUTABLE_PART_NOTICE } : {}),
     };
   });
 }
@@ -854,6 +884,12 @@ export const WRITABLE_SKILL_KEY = /^(?!akh2\/)[a-z0-9][a-z0-9-]{0,60}(?:\/[a-z0-
 export const TEAM_SKILL_LICENSE = 'Organization-owned, authored in Mana';
 
 export const HOSTED_SKILL_LICENSE = 'As published at its hosted address';
+
+// A skill the organization wrote through Mana, stored in full or as a hosted
+// reference. An imported public skill, and any other license, is not one. Pure.
+export function isOrganizationSkill(version: { readonly license: string }): boolean {
+  return version.license === TEAM_SKILL_LICENSE || version.license === HOSTED_SKILL_LICENSE;
+}
 
 export type SkillAuthoring = {
   readonly skillKey: string;
@@ -1281,6 +1317,17 @@ export const startSessionMana = gap('mana_session_start');
 export const appendSessionMessagesMana = gap('mana_session_append');
 export const commitSessionMana = gap('mana_session_commit');
 export const proposeMemoryMana = gap('mana_memory_propose');
+// A skill bundle travels between a client and Mana Cloud only (#1129).
+export async function skillBundlePullMana(_input: object): Promise<{
+  readonly skillKey: string; readonly artifactId: string; readonly hostedAt?: string;
+  readonly hostedPin?: { readonly revision: string; readonly digest: string } | null;
+  readonly bundle?: BuiltSkillManifest & {
+    readonly archive: Uint8Array; readonly files: readonly SkillBundleFile[]; readonly classes: ReadonlyMap<string, SkillPartClass>;
+  };
+} | null> {
+  throw new EditionGap('mana_skill_pull');
+}
+export const uploadSkillArchiveMana = gap('mana_skill_upload');
 
 export async function readSessionMana(_input: object): Promise<{
   readonly collectionIds: readonly string[]; readonly messages: readonly { readonly artifactId: string }[];
@@ -1363,4 +1410,10 @@ export async function grantLocalAgentMana(input: {
       ])),
     });
   });
+}
+
+// The whole walk of the event ledger. A write walks only the events after
+// its checkpoint; this walk also covers the events before it.
+export async function verifyLedgerMana(input: { readonly stateDirectory: string }): Promise<ReturnType<typeof walkStoredLedger>> {
+  return withDatabase(input.stateDirectory, async (database) => walkStoredLedger(database));
 }

@@ -3,9 +3,12 @@ export type JsonSchema = Readonly<Record<string, unknown>>;
 // A connection-level failure: the model service did not respond. A reachable
 // service that misbehaves throws a plain Error instead. TypeSafe is the one
 // hosted judgment service (JEV-01); the others run beside Mana.
+export type ModelServiceName = 'Ollama' | 'LM Studio' | 'Bedrock' | 'TypeSafe' | 'Remote model';
+
 export class ModelUnreachableError extends Error {
-  constructor(service: 'Ollama' | 'LM Studio' | 'Bedrock' | 'TypeSafe') {
-    super(service === 'TypeSafe' ? 'Mana cannot reach the TypeSafe service.' : `Mana cannot reach the local ${service} service.`);
+  constructor(service: ModelServiceName) {
+    super(service === 'TypeSafe' || service === 'Remote model'
+      ? `Mana cannot reach the ${service} service.` : `Mana cannot reach the local ${service} service.`);
     this.name = 'ModelUnreachableError';
   }
 }
@@ -18,7 +21,7 @@ export class ModelUnreachableError extends Error {
 // the work (2026-09-22: the hosted embedding rebuild threw away 886 documents
 // on one throttled batch).
 export class ModelBusyError extends Error {
-  constructor(service: 'Ollama' | 'LM Studio' | 'Bedrock' | 'TypeSafe') {
+  constructor(service: ModelServiceName) {
     super(`The ${service} service asked Mana to retry later.`);
     this.name = 'ModelBusyError';
   }
@@ -34,8 +37,11 @@ export function modelUsage(input: unknown, output: unknown): ModelUsage | undefi
     ? { inputTokens: input, outputTokens: output } : undefined;
 }
 
+// 'remote' is the operator's own gateway behind an exact-host allowlist.
+export type ModelProviderId = 'ollama' | 'lmstudio' | 'bedrock' | 'remote';
+
 export type StructuredGenerationProvider = {
-  readonly providerId: 'ollama' | 'lmstudio' | 'bedrock';
+  readonly providerId: ModelProviderId;
   readonly chatModel: string;
   structuredChat(input: {
     readonly system: string;
@@ -45,10 +51,10 @@ export type StructuredGenerationProvider = {
 };
 
 // The service name that an error names for each provider.
-export const MODEL_SERVICE_NAMES = { ollama: 'Ollama', lmstudio: 'LM Studio', bedrock: 'Bedrock' } as const;
+export const MODEL_SERVICE_NAMES = { ollama: 'Ollama', lmstudio: 'LM Studio', bedrock: 'Bedrock', remote: 'Remote model' } as const;
 
 export type EmbeddingProvider = {
-  readonly providerId: 'ollama' | 'lmstudio' | 'bedrock';
+  readonly providerId: ModelProviderId;
   readonly embedModel: string;
   embed(texts: readonly string[]): Promise<readonly (readonly number[])[]>;
 };

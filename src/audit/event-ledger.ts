@@ -475,6 +475,9 @@ const eventCatalog: ReadonlySet<string> = new Set([
   'token_issued', 'token_revoked', 'answer_metered',
   'oauth_client_registered', 'oauth_code_issued',
   'oauth_refresh_issued', 'oauth_refresh_rotated', 'oauth_refresh_reuse_revoked', 'oauth_refresh_revoked',
+  // Issue #224 (migration 079): a consumed refresh token re-accepted once
+  // after a lost response, and the undo of a re-acceptance whose mint failed.
+  'oauth_refresh_reaccepted', 'oauth_refresh_reaccept_undone',
   'oauth_subject_binding_created', 'oauth_subject_binding_revoked', 'oauth_subject_binding_rebound',
   'oauth_client_approved', 'oauth_client_approval_revoked',
   // Issue #42 (migration 069): the purge removed unused clients.
@@ -516,6 +519,9 @@ const eventCatalog: ReadonlySet<string> = new Set([
   // Issue #585 (migration 072): the organization of a tenant was deleted in
   // the sign-in provider, and the tenant is closed.
   'tenant_closed',
+  // Company edition step 2 (migration 084): one send of content to the
+  // operator's remote model gateway. Its payload names no content.
+  'model_content_sent',
 ]);
 
 function isCount(value: unknown): boolean {
@@ -530,6 +536,13 @@ const payloadShapes: ReadonlyMap<string, Readonly<Record<string, (value: unknown
     tombstoned: isCount,
     corrected: isCount,
     created: isCount,
+  }],
+  ['model_content_sent', {
+    provider: (value: unknown) => value === 'remote',
+    model: (value: unknown) => typeof value === 'string' && value.length > 0 && value.length <= 1024,
+    host: (value: unknown) => typeof value === 'string' && value.length > 0 && value.length <= 512,
+    surface: (value: unknown) => value === 'chat' || value === 'embeddings',
+    bytes: isCount,
   }],
 ]);
 

@@ -4,8 +4,9 @@ import { OllamaClient } from './ollama.ts';
 import type { EmbeddingProvider, StructuredGenerationProvider } from './provider.ts';
 import { OLLAMA_ENVIRONMENT } from './ollama.ts';
 import { LM_STUDIO_ENVIRONMENT } from './lm-studio.ts';
+import { REMOTE_MODEL_ENVIRONMENT, RemoteCompatibleClient } from './remote-compatible.ts';
 
-export type LocalModelProviderName = 'ollama' | 'lmstudio' | 'bedrock';
+export type LocalModelProviderName = 'ollama' | 'lmstudio' | 'bedrock' | 'remote';
 
 export const LOCAL_MODEL_ENVIRONMENT = {
   provider: 'MANA_MODEL_PROVIDER',
@@ -15,7 +16,8 @@ export function localModelProviderName(value?: string): LocalModelProviderName {
   if (value === undefined || value.trim() === '' || value === 'ollama') return 'ollama';
   if (value === 'lmstudio') return 'lmstudio';
   if (value === 'bedrock') return 'bedrock';
-  throw new Error('MANA_MODEL_PROVIDER must be ollama, lmstudio, or bedrock.');
+  if (value === 'remote') return 'remote';
+  throw new Error('MANA_MODEL_PROVIDER must be ollama, lmstudio, bedrock, or remote.');
 }
 
 export type LocalModelOptions = {
@@ -23,6 +25,9 @@ export type LocalModelOptions = {
   readonly ollamaUrl?: string | undefined;
   readonly lmStudioUrl?: string | undefined;
   readonly bedrockRegion?: string | undefined;
+  readonly remoteUrl?: string | undefined;
+  readonly remoteAllowedHosts?: string | undefined;
+  readonly remoteTokenFile?: string | undefined;
   readonly chatModel?: string | undefined;
   readonly embedModel?: string | undefined;
   readonly fetchImpl?: typeof fetch | undefined;
@@ -53,6 +58,15 @@ export function localModelOptionsFromEnvironment(environment: NodeJS.ProcessEnv)
     ...(environment[BEDROCK_ENVIRONMENT.embedModel] === undefined
       ? {} : { embedModel: environment[BEDROCK_ENVIRONMENT.embedModel] }),
   };
+  // Only the remote keys; a missing one stays undefined and the provider refuses.
+  if (modelProvider === 'remote') return {
+    modelProvider,
+    remoteUrl: environment[REMOTE_MODEL_ENVIRONMENT.url],
+    remoteAllowedHosts: environment[REMOTE_MODEL_ENVIRONMENT.allowedHosts],
+    remoteTokenFile: environment[REMOTE_MODEL_ENVIRONMENT.tokenFile],
+    chatModel: environment[REMOTE_MODEL_ENVIRONMENT.model],
+    embedModel: environment[REMOTE_MODEL_ENVIRONMENT.embedModel],
+  };
   return {
     modelProvider,
     ...(environment[OLLAMA_ENVIRONMENT.url] === undefined
@@ -73,8 +87,16 @@ function bedrockClient(input: LocalModelOptions): BedrockClient {
   });
 }
 
+function remoteClient(input: LocalModelOptions): RemoteCompatibleClient {
+  return new RemoteCompatibleClient({
+    url: input.remoteUrl, allowedHosts: input.remoteAllowedHosts, tokenFile: input.remoteTokenFile,
+    model: input.chatModel, embedModel: input.embedModel, fetchImpl: input.fetchImpl,
+  });
+}
+
 export function createGenerationProvider(input: LocalModelOptions): StructuredGenerationProvider {
   if (input.modelProvider === 'bedrock') return bedrockClient(input);
+  if (input.modelProvider === 'remote') return remoteClient(input);
   if ((input.modelProvider ?? 'ollama') === 'ollama') {
     return new OllamaClient({
       ...(input.ollamaUrl === undefined ? {} : { baseUrl: input.ollamaUrl }),
@@ -97,6 +119,7 @@ export function createGenerationProvider(input: LocalModelOptions): StructuredGe
 
 export function createEmbeddingProvider(input: LocalModelOptions): EmbeddingProvider {
   if (input.modelProvider === 'bedrock') return bedrockClient(input);
+  if (input.modelProvider === 'remote') return remoteClient(input);
   if ((input.modelProvider ?? 'ollama') === 'ollama') {
     return new OllamaClient({
       ...(input.ollamaUrl === undefined ? {} : { baseUrl: input.ollamaUrl }),

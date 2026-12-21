@@ -16,6 +16,9 @@ export type SkillRosterEntry = {
   // A skill hosted elsewhere (owner, 2026-09-23): the store keeps where it
   // lives, not a copy, and an agent installs it from there.
   readonly hostedAt?: string;
+  // Issue #904: true for a skill the organization wrote, which the MCP
+  // server lists as a resource; absent for an imported public skill.
+  readonly organization?: true;
 };
 
 // The address a reference card names in its front matter, or null for a
@@ -32,12 +35,32 @@ export function skillHostedAt(body: string): string | null {
   }
 }
 
+// Issue #1129: a pin names one upstream revision of a hosted skill and the
+// manifest digest of its bundle. The store keeps the pin, never the bytes.
+export type SkillHostedPin = { readonly revision: string; readonly digest: string };
+export const SKILL_PIN_REVISION = /^[A-Za-z0-9][A-Za-z0-9._+\/-]{0,99}$/u;
+export const SKILL_PIN_DIGEST = /^[0-9a-f]{64}$/u;
+
+// The pin a reference card records, or null for an unpinned card.
+export function skillHostedPin(body: string): SkillHostedPin | null {
+  const front = /^---\r?\n([\s\S]*?)\r?\n---/u.exec(body.trimStart())?.[1];
+  const revision = front === undefined ? undefined : /^hosted_revision:\s*(\S+)\s*$/mu.exec(front)?.[1];
+  const digest = front === undefined ? undefined : /^hosted_digest:\s*sha256:(\S+)\s*$/mu.exec(front)?.[1];
+  return revision === undefined || digest === undefined || !SKILL_PIN_REVISION.test(revision) || !SKILL_PIN_DIGEST.test(digest)
+    ? null : { revision, digest };
+}
+
 // The body a reference is stored as: a small skill whose front matter names
 // the hosted address, so every reader of the store sees the same pointer.
-export function skillReferenceCard(input: { readonly name: string; readonly description: string; readonly hostedAt: string }): string {
+// Issue #1129: a pin, when given, is recorded in the card, so a pull returns
+// the address, the revision and the digest the hosted bundle must have.
+export function skillReferenceCard(input: {
+  readonly name: string; readonly description: string; readonly hostedAt: string; readonly pin?: SkillHostedPin;
+}): string {
   const description = input.description.replace(/\s+/gu, ' ').trim();
   return [
-    '---', `name: ${input.name}`, `description: ${description}`, `hosted_at: ${input.hostedAt}`, '---',
+    '---', `name: ${input.name}`, `description: ${description}`, `hosted_at: ${input.hostedAt}`,
+    ...(input.pin === undefined ? [] : [`hosted_revision: ${input.pin.revision}`, `hosted_digest: sha256:${input.pin.digest}`]), '---',
     `# ${input.name}`, '',
     `This skill is hosted at ${input.hostedAt}. Read it or install it from there; the store keeps this reference, not a copy.`, '',
   ].join('\n');

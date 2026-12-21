@@ -52,8 +52,23 @@ function familyRank(memoryKey: string): number {
   ));
 }
 
+// Issue #982 F2: a record body is stored text, and it reaches every agent of
+// the tenant. Every body line gets the same quote prefix, so no body line
+// starts at the line start: it cannot open a server heading, a fence or a
+// tag there, and it cannot imitate a server line, in any script or with any
+// invisible character. Only the server writes a line that starts with `#` or
+// with its own text. A blank line keeps the bare quote mark, so the quote
+// runs to the end of the record. Each kind of line break counts, not only \n.
+const LINE_BREAK = /\r\n|[\n\r\u000b\u000c\u0085\u2028\u2029]/u;
+const BODY_PREFIX = '> ';
+
+function bodyLine(line: string): string {
+  return line === '' ? BODY_PREFIX.trimEnd() : `${BODY_PREFIX}${line}`;
+}
+
 function section(memory: StandingMemory): string {
-  return `\n\n## ${memory.memoryKey}\n${memory.text.trim()}`;
+  const body = memory.text.trim().split(LINE_BREAK).map(bodyLine).join('\n');
+  return `\n\n## ${memory.memoryKey}\n${body}`;
 }
 
 // The one usage meter (COM-01), shown where the agent reads it: the model
@@ -115,9 +130,21 @@ export const OMITTED_KEYS_NAMED = 12;
 // titles, so a title never displaces a record.
 export const OMITTED_NOTICE_MAXIMUM_BYTES = 3_000;
 
-function titleLine(title: string, memoryKey: string): string {
-  return `\n- ${title.replace(/\s+/gu, ' ').trim().slice(0, LEARNING_TITLE_MAXIMUM_CHARACTERS)} · ${memoryKey}`;
+// Issue #982 F3: a stored title is data that a member may have written, so the
+// server lists it after its key, on one line and in quotes, and never calls it
+// a rule. The key is a checked identifier; the title is not.
+function flatTitle(title: string): string {
+  return title.replace(/[\s\p{Cc}]+/gu, ' ').trim();
 }
+
+function titleLine(title: string, memoryKey: string): string {
+  // The cut counts code points, so it never splits a surrogate pair.
+  const cut = Array.from(flatTitle(title)).slice(0, LEARNING_TITLE_MAXIMUM_CHARACTERS).join('');
+  const quoted = cut.replace(/["\\]/gu, (mark) => `\\${mark}`);
+  return `\n- ${memoryKey}: "${quoted}"`;
+}
+
+const TITLES_NOTE = 'stored titles, quoted after their keys';
 
 function learningLine(learning: StandingLearningTitle): string {
   return titleLine(learning.title, learning.memoryKey);
@@ -131,11 +158,22 @@ function bareKeys(keys: readonly string[]): string {
   return `${named.join(', ')}${rest > 0 ? `, and ${rest} more` : ''}`;
 }
 
+// Issue #916: the record scan stops at its page limit on a very large store,
+// so the agent is told that the list above is not the whole family.
+export const INCOMPLETE_NOTICE = '\n\nThe record scan stopped at its page limit, so more records may exist; mana_memory_list with memoryKeyPrefix config/ or highlight/ reads the rest.';
+
 // The closing notice: config/ records first, each with its title while the
 // lines fit `available` bytes, and then the keys that it lists without a
 // title. A record whose title is empty or is its key has no title to show.
-// When no title fits, the notice keeps its bare form.
-function omittedNotice(omitted: readonly StandingMemory[], available: number): string {
+// When no title fits, the notice keeps its bare form. An incomplete scan adds
+// one line, charged to the same bound and left out when it does not fit.
+function omittedNotice(omitted: readonly StandingMemory[], available: number, incomplete: boolean): string {
+  const limit = Math.min(OMITTED_NOTICE_MAXIMUM_BYTES, available);
+  const tail = incomplete && Buffer.byteLength(INCOMPLETE_NOTICE, 'utf8') <= limit ? INCOMPLETE_NOTICE : '';
+  return omittedRecords(omitted, limit - Buffer.byteLength(tail, 'utf8')) + tail;
+}
+
+function omittedRecords(omitted: readonly StandingMemory[], limit: number): string {
   if (omitted.length === 0) return '';
   const ordered = [
     ...omitted.filter((memory) => memory.memoryKey.startsWith('config/')),
@@ -143,14 +181,13 @@ function omittedNotice(omitted: readonly StandingMemory[], available: number): s
   ];
   const render = (lines: readonly string[], bare: readonly string[]): string => (lines.length === 0
     ? `\n\n${OMITTED_HEADING}): ${bareKeys(bare)}`
-    : `\n\n${OMITTED_HEADING}; each title is the rule):${lines.join('')}${bare.length === 0 ? ''
+    : `\n\n${OMITTED_HEADING}; ${TITLES_NOTE}):${lines.join('')}${bare.length === 0 ? ''
       : `\n${bare.length} by key only (no title, or cut to fit the bound): ${bareKeys(bare)}`}`);
-  const limit = Math.min(OMITTED_NOTICE_MAXIMUM_BYTES, available);
   const lines: string[] = [];
   const bare: string[] = [];
   let cut = false;
   for (const [index, memory] of ordered.entries()) {
-    const title = memory.title.replace(/\s+/gu, ' ').trim();
+    const title = flatTitle(memory.title);
     if (cut || title === '' || title === memory.memoryKey) {
       bare.push(memory.memoryKey);
       continue;
@@ -188,6 +225,9 @@ export function buildStandingInstructions(input: {
   // reserve, as the roster is, so when the reserve is full it displaces
   // learning titles and never a config/ record.
   readonly hostSection?: string;
+  // Issue #916: true when the record scan stopped at its page limit, so the
+  // records above may not be the whole family.
+  readonly incomplete?: boolean;
 }): StandingInstructions {
   const maximumBytes = input.maximumBytes ?? STANDING_INSTRUCTIONS_MAXIMUM_BYTES;
   if (!Number.isInteger(maximumBytes) || maximumBytes < 1_000 || maximumBytes > 64_000) {
@@ -245,13 +285,13 @@ export function buildStandingInstructions(input: {
   // itself is bounded: a store with many omitted keys names the first few
   // and counts the rest, rather than spending the saving on the notice. It is
   // known before the learning titles are, and they spend only what it leaves.
-  const notice = omittedNotice(omitted, maximumBytes - Buffer.byteLength(text, 'utf8'));
+  const notice = omittedNotice(omitted, maximumBytes - Buffer.byteLength(text, 'utf8'), input.incomplete === true);
   const titleBytes = maximumBytes - Buffer.byteLength(notice, 'utf8');
   const learnings = digestLines;
   if (learnings.length > 0) {
     // The digest always fits at least its heading; titles follow until the
     // bound, and the rest is a count with the call that lists them.
-    const heading = `\n\n## learning/ titles (${learnings.length} active; each title is the rule, and mana_memory_list by memoryKey then mana_memory_read gives one body)`;
+    const heading = `\n\n## learning/ titles (${learnings.length} active; ${TITLES_NOTE}; mana_memory_list by memoryKey then mana_memory_read gives one body)`;
     const overflow = (count: number): string => `\n… and ${count} more; list them with mana_memory_list memoryKeyPrefix learning/`;
     if (Buffer.byteLength(text + heading + overflow(learnings.length), 'utf8') <= titleBytes) {
       text += heading;

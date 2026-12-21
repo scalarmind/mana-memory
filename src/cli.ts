@@ -2,12 +2,14 @@
 // Mana Memory: the command line of the one-person edition.
 import { homedir } from 'node:os';
 import { resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
-  grantLocalAgentMana, initializeMana, listMemoriesMana, rememberInteractionMana, revokeLocalAgentMana, searchMana,
+  grantLocalAgentMana, initializeMana, listMemoriesMana, rememberInteractionMana, revokeLocalAgentMana, searchMana, verifyLedgerMana,
 } from './application.ts';
 import { readRetrievalBounds } from './config/bounds.ts';
 import { actingAgentOf, agentName, newAgentToken, readAgents, tokenSha256, writeAgents } from './local/agents.ts';
 import { explainStoreFailure } from './local/store-version.ts';
+import { connectCommands, connectedPrompt } from './mcp/connect-prompt.ts';
 import { LOCAL_HTTP_PORT, startLocalHttpServer } from './mcp/local-http.ts';
 import { startManaMcpServer } from './mcp/server.ts';
 import { sha256Hex } from './knowledge/artifact-identity.ts';
@@ -30,6 +32,8 @@ Usage: mana <command> [options]
   remember --key K --text T    Store a statement under a key (--title, --type).
   search <query>               Search the store.
   memory list [--prefix P]     List the active records.
+  prompt                       Print the prompt to paste into a connected agent.
+  verify                       Check every event of the store's ledger.
 
 The store is in --state, or MANA_STATE, or ~/.mana-memory.`;
 
@@ -58,6 +62,14 @@ function words(args: readonly string[]): readonly string[] {
     else out.push(arg);
   }
   return out;
+}
+
+// The path of this file, for the commands that start the stdio server.
+const CLI_PATH = fileURLToPath(import.meta.url);
+
+// The store folder the person named, or undefined for the default one.
+function stateOption(args: readonly string[], environment: Readonly<Record<string, string | undefined>>): string | undefined {
+  return optionValue(args, '--state') ?? environment['MANA_STATE'];
 }
 
 export function stateDirectoryOf(args: readonly string[], environment: Readonly<Record<string, string | undefined>>): string {
@@ -96,6 +108,22 @@ export async function main(
       }]);
       output.log(`Agent ${held} added.`);
       output.log(`Token (shown once): ${token}`);
+      output.log('');
+      // In the container, the agent runs on the machine and reaches the
+      // published port; a stdio command would name a path inside the image.
+      if (environment['MANA_IN_CONTAINER'] === '1') {
+        output.log('Connect it over HTTP once the server runs (docker compose up -d):');
+        output.log(`  Claude Code: claude mcp add --transport http mana http://127.0.0.1:${LOCAL_HTTP_PORT}/mcp --header "Authorization: Bearer <token>"`);
+        output.log(`  Other:       an HTTP MCP server at http://127.0.0.1:${LOCAL_HTTP_PORT}/mcp with the header Authorization: Bearer <token>`);
+      } else {
+        output.log('Connect it over stdio (no token needed):');
+        const named = stateOption(args, environment) === undefined ? {} : { stateDirectory };
+        for (const line of connectCommands({ cli: CLI_PATH, agent: held, ...named })) output.log(`  ${line}`);
+        output.log(`Or over HTTP: run mana serve, and send the token as a bearer token to http://127.0.0.1:${LOCAL_HTTP_PORT}/mcp.`);
+      }
+      output.log('');
+      output.log('Then paste this into the agent (mana prompt prints it again):');
+      output.log(connectedPrompt());
       return 0;
     }
     if (command === 'agent' && sub === 'list') {
@@ -165,6 +193,19 @@ export async function main(
         stateDirectory, state: 'active', limit: 100, ...(prefix === undefined ? {} : { memoryKeyPrefix: prefix }),
       });
       for (const memory of memories) output.log(`${memory.memoryKey ?? '-'}\t${memory.title ?? ''}`);
+      return 0;
+    }
+    if (command === 'verify') {
+      const walked = await verifyLedgerMana({ stateDirectory });
+      if (walked.ok) {
+        output.log(`The ledger is intact: ${walked.events} events.`);
+        return 0;
+      }
+      output.error(`The ledger is broken at event ${walked.brokenAt.toString()} (${walked.rule}).`);
+      return 1;
+    }
+    if (command === 'prompt') {
+      output.log(connectedPrompt());
       return 0;
     }
     output.error(USAGE);

@@ -133,6 +133,12 @@ scoped_candidates AS MATERIALIZED (
   )
 )`;
   const candidateSource = collectionIds === undefined ? 'authorized_candidates' : 'scoped_candidates';
+  const summaryVector = includeSummary ? `to_tsvector('simple', concat_ws(E'\\n',
+      summary.content ->> 'oneLine', summary.content ->> 'brief',
+      summary.content #>> '{strongestIdea,text}',
+      (SELECT string_agg(element ->> 'text', E'\\n')
+       FROM jsonb_array_elements(COALESCE(summary.content -> 'keyElements', '[]'::jsonb)) element)
+    ))` : "''::tsvector";
   return {
     sql: `
 WITH authorized_candidates AS MATERIALIZED (
@@ -161,12 +167,8 @@ WITH authorized_candidates AS MATERIALIZED (
 summary_candidates AS MATERIALIZED (
   SELECT candidates.*,
     ${includeSummary ? 'summary.content' : 'NULL::jsonb'} AS summary_content,
-    ${includeSummary ? `to_tsvector('simple', concat_ws(E'\\n',
-      summary.content ->> 'oneLine', summary.content ->> 'brief',
-      summary.content #>> '{strongestIdea,text}',
-      (SELECT string_agg(element ->> 'text', E'\\n')
-       FROM jsonb_array_elements(COALESCE(summary.content -> 'keyElements', '[]'::jsonb)) element)
-    ))` : "''::tsvector"} AS summary_search_vector
+    ${summaryVector} AS summary_search_vector,
+    candidates.search_vector || ${summaryVector} AS lexical_vector
   FROM ${candidateSource} candidates
   ${includeSummary ? `LEFT JOIN LATERAL (
     SELECT content FROM derived.artifact_summary
@@ -177,15 +179,15 @@ summary_candidates AS MATERIALIZED (
 ),
 lexical_candidates AS MATERIALIZED (
   SELECT candidates.*,
-    ((search_vector || summary_search_vector) @@ plainto_tsquery('simple', $1)) AS lexical_and,
-    ((search_vector || summary_search_vector) @@ phraseto_tsquery('simple', $1)) AS lexical_phrase,
+    (lexical_vector @@ plainto_tsquery('simple', $1)) AS lexical_and,
+    (lexical_vector @@ phraseto_tsquery('simple', $1)) AS lexical_phrase,
     (summary_search_vector @@ to_tsquery('simple', $2)) AS summary_matched,
     (GREATEST(
-      ts_rank_cd(search_vector || summary_search_vector, plainto_tsquery('simple', $1)) * 4,
-      ts_rank_cd(search_vector || summary_search_vector, to_tsquery('simple', $2))
-    ) + ts_rank_cd(search_vector || summary_search_vector, phraseto_tsquery('simple', $1)) * 2) AS relevance_score
+      ts_rank_cd(lexical_vector, plainto_tsquery('simple', $1)) * 4,
+      ts_rank_cd(lexical_vector, to_tsquery('simple', $2))
+    ) + ts_rank_cd(lexical_vector, phraseto_tsquery('simple', $1)) * 2) AS relevance_score
   FROM summary_candidates candidates
-  WHERE (search_vector || summary_search_vector) @@ to_tsquery('simple', $2)
+  WHERE lexical_vector @@ to_tsquery('simple', $2)
 ),
 staged_candidates AS MATERIALIZED (
   SELECT candidates.* FROM lexical_candidates candidates
@@ -198,7 +200,11 @@ lane_candidates AS (
   ) AS lane_rank
   FROM staged_candidates candidates
 )
-SELECT * FROM lane_candidates
+SELECT artifact_id, document_id, title, body, source_url, connection_id, source_type, native_user_id,
+  content_kind, knowledge_role, memory_type, memory_state, memory_source_artifact_id,
+  memory_valid_from, memory_valid_until, memory_key, captured_at, required_clearance,
+  summary_content, lexical_and, lexical_phrase, summary_matched, relevance_score, lane_rank
+FROM lane_candidates
 WHERE lane_rank <= 20
 ORDER BY relevance_score DESC, artifact_id
 LIMIT 50`,
@@ -272,7 +278,8 @@ WITH authorized_candidates AS MATERIALIZED (
   JOIN canon.policy_exposure e ON e.artifact_id = a.artifact_id
   JOIN canon.source_connection s ON s.connection_id = a.connection_id
   LEFT JOIN canon.memory_record memory ON memory.artifact_id = a.artifact_id
-  WHERE ${predicate.sql}
+  WHERE d.artifact_id = $1
+    AND ${predicate.sql}
     AND (s.source_type <> 'memory' OR (
       memory.state = 'active' AND memory.valid_from <= $2::timestamptz
       AND (memory.valid_until IS NULL OR memory.valid_until > $2::timestamptz)

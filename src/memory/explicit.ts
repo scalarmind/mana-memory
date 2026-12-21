@@ -324,15 +324,18 @@ export async function listExplicitMemories(input: {
 export async function listAllExplicitMemories(input: {
   readonly database: DatabaseHandle; readonly blobStore: BlobStore;
   readonly requester: RequesterVector; readonly now: string;
-  readonly memoryKeyPrefix?: string;
+  readonly memoryKey?: string; readonly memoryKeyPrefix?: string;
+  readonly collectionIds?: readonly string[];
 }): Promise<{ readonly memories: readonly ExplicitMemoryView[]; readonly complete: boolean }> {
   const now = instant(input.now, 'memory report time');
+  const memoryKey = stableMemoryKey(input.memoryKey);
   const memoryKeyPrefix = stableMemoryKey(input.memoryKeyPrefix);
   const visible: ExplicitMemoryView[] = [];
   let after: { readonly createdSeq: bigint; readonly artifactId: string } | undefined;
   for (let page = 0; page < MEMORY_LIST_MAXIMUM_PAGES; page += 1) {
     const rows = await memoryRows({
       database: input.database, limit: 100, state: 'active',
+      ...(memoryKey === null ? {} : { memoryKey }),
       ...(memoryKeyPrefix === null ? {} : { memoryKeyPrefix }),
       ...(after === undefined ? {} : { after }),
     });
@@ -341,6 +344,7 @@ export async function listAllExplicitMemories(input: {
         || (row.valid_until !== null && Date.parse(storedInstant(row.valid_until)) <= Date.parse(now))) continue;
       const item = await authorizedMemoryView({
         database: input.database, blobStore: input.blobStore, row, requester: input.requester, now,
+        ...(input.collectionIds === undefined ? {} : { collectionIds: input.collectionIds }),
       });
       if (item !== null) visible.push(item);
     }
@@ -657,6 +661,33 @@ export function assessMemoryQuality(input: {
   };
 }
 
+// The duplicate check reads the writer's most recent active memories, not all
+// of them (#907 step 6, 2026-12-10): reading every one made each write grow
+// with the writer's store, 128 of 248 ms at 2,000 records. The verdict is a
+// quality warning, never an access decision, so a bounded window is enough.
+export const DUPLICATE_CHECK_WINDOW = 200;
+
+export async function recentActiveMemories(
+  database: DatabaseHandle,
+  actorPrincipal: string,
+  excludedArtifactId: string | null,
+  window: number = DUPLICATE_CHECK_WINDOW,
+): Promise<readonly { readonly title: string; readonly text: string }[]> {
+  if (!Number.isSafeInteger(window) || window < 1) throw new Error('The duplicate check window is not valid.');
+  const rows = await database.query<{ title: string; body: string }>(
+    `SELECT document.title, document.body
+     FROM canon.memory_record memory
+     JOIN canon.document_version document ON document.artifact_id = memory.artifact_id
+     WHERE memory.creator_principal = $1 AND memory.state = 'active'
+       AND ${notDeleted('memory.artifact_id')}
+       AND ($2::text IS NULL OR memory.artifact_id <> $2)
+     ORDER BY memory.created_seq DESC
+     LIMIT $3`,
+    [actorPrincipal, excludedArtifactId, window],
+  );
+  return rows.rows.map((row) => ({ title: row.title, text: row.body }));
+}
+
 function stableMemoryKey(value: string | undefined): string | null {
   if (value === undefined) return null;
   const key = value.trim().normalize('NFC');
@@ -703,7 +734,13 @@ export async function recordExplicitMemory(input: {
   if (input.requester.identity.principalId !== input.actorPrincipal) {
     throw new Error('The memory creator does not match the requester.');
   }
+  // A requester that holds neither write action reads no key (F-1): the
+  // key lookups and their errors below would tell it a key exists.
+  if (!input.requester.allowedActions.includes('add') && !input.requester.allowedActions.includes('correct')) {
+    throw new Error('The requester cannot write this memory.');
+  }
   const memoryKey = writableMemoryKey(input.memoryKey);
+  const now = instant(input.now, 'memory extraction time');
   const keyedPrior = memoryKey === null ? undefined : (await input.database.query<{ artifact_id: string }>(
     `SELECT memory.artifact_id FROM canon.memory_record memory
      WHERE memory.memory_key = $1 AND memory.state = 'active'
@@ -711,6 +748,9 @@ export async function recordExplicitMemory(input: {
      ORDER BY memory.created_seq DESC LIMIT 1`,
     [memoryKey],
   )).rows[0]?.artifact_id;
+  // Authorize the read of the keyed record before any answer that names it:
+  // the mismatch below would tell a writer that an unreadable key is occupied.
+  if (keyedPrior !== undefined) await requireReadableMemory(input, keyedPrior, now);
   if (keyedPrior !== undefined && input.priorArtifactId !== undefined && keyedPrior !== input.priorArtifactId) {
     throw new Error('The memory key and prior memory do not identify the same memory.');
   }
@@ -719,7 +759,6 @@ export async function recordExplicitMemory(input: {
   if (!input.requester.allowedActions.includes(action)) {
     throw new Error('The requester cannot write this memory.');
   }
-  const now = instant(input.now, 'memory extraction time');
   const observedAt = instant(input.observedAt ?? now, 'memory observation time');
   const validFrom = instant(input.validFrom ?? observedAt, 'memory validity start');
   const validUntil = input.validUntil === undefined ? null : instant(input.validUntil, 'memory validity end');
@@ -788,18 +827,9 @@ export async function recordExplicitMemory(input: {
     // read of that key answers as though it is free (2026-09-12).
     if (prior === null) throw new Error('The requester cannot write this memory.');
   }
-  const activeMemoryRows = await input.database.query<{ title: string; body: string }>(
-    `SELECT document.title, document.body
-     FROM canon.memory_record memory
-     JOIN canon.document_version document ON document.artifact_id = memory.artifact_id
-     WHERE memory.creator_principal = $1 AND memory.state = 'active'
-       AND ${notDeleted('memory.artifact_id')}
-       AND ($2::text IS NULL OR memory.artifact_id <> $2)`,
-    [input.actorPrincipal, priorArtifactId ?? null],
-  );
   const quality = assessMemoryQuality({
     text, title,
-    activeMemories: activeMemoryRows.rows.map((row) => ({ title: row.title, text: row.body })),
+    activeMemories: await recentActiveMemories(input.database, input.actorPrincipal, priorArtifactId ?? null),
   });
   const memoryTenant = await sessionTenant(input.database);
   const memorySource = registerMemorySource(input.actorPrincipal, memoryTenant);
@@ -1095,6 +1125,11 @@ export async function recordInteractionMemory(input: {
     || input.requester.identity.actingAgent !== input.actorAgent) {
     throw new Error('The memory creator does not match the requester.');
   }
+  // A requester that holds neither write action reads no key (F-1): the
+  // key lookups and their errors below would tell it a key exists.
+  if (!input.requester.allowedActions.includes('add') && !input.requester.allowedActions.includes('correct')) {
+    throw new Error('The requester cannot write this memory.');
+  }
   const memoryKey = writableMemoryKey(input.memoryKey);
   const interactionId = safeText(input.interactionId, 'interaction identifier', 160);
   if (!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$/u.test(interactionId)) {
@@ -1119,6 +1154,9 @@ export async function recordInteractionMemory(input: {
     [memoryKey],
   )).rows[0];
   const keyedPrior = keyedActive?.artifact_id;
+  // Authorize the read of the keyed record before any answer that names it
+  // (see recordExplicitMemory).
+  if (keyedPrior !== undefined) await requireReadableMemory(input, keyedPrior, now);
   if (keyedPrior !== undefined && input.priorArtifactId !== undefined && keyedPrior !== input.priorArtifactId) {
     throw new Error('The memory key and prior memory do not identify the same memory.');
   }
@@ -1211,18 +1249,9 @@ export async function recordInteractionMemory(input: {
     }
     await requireReadableMemory(input, priorArtifactId, now);
   }
-  const activeMemoryRows = await input.database.query<{ title: string; body: string }>(
-    `SELECT document.title, document.body
-     FROM canon.memory_record memory
-     JOIN canon.document_version document ON document.artifact_id = memory.artifact_id
-     WHERE memory.creator_principal = $1 AND memory.state = 'active'
-       AND ${notDeleted('memory.artifact_id')}
-       AND ($2::text IS NULL OR memory.artifact_id <> $2)`,
-    [input.actorPrincipal, priorArtifactId ?? null],
-  );
   const quality = assessMemoryQuality({
     text, title,
-    activeMemories: activeMemoryRows.rows.map((row) => ({ title: row.title, text: row.body })),
+    activeMemories: await recentActiveMemories(input.database, input.actorPrincipal, priorArtifactId ?? null),
   });
   const collectionIds = [...new Set(input.collectionIds ?? [])].sort();
   // A correction keeps the audience of the record it corrects unless the

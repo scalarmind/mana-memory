@@ -10,7 +10,7 @@ RUN mkdir -p /data && chown node:node /data
 USER node
 # Inside the container the server listens on every interface; compose.yaml
 # publishes it on 127.0.0.1 of the machine only.
-ENV MANA_STATE=/data/store MANA_HOST=0.0.0.0 MANA_PORT=8765
+ENV MANA_STATE=/data/store MANA_HOST=0.0.0.0 MANA_PORT=8765 MANA_IN_CONTAINER=1
 VOLUME ["/data"]
 EXPOSE 8765
 HEALTHCHECK --interval=30s --timeout=3s CMD node -e "fetch('http://127.0.0.1:8765/health').then((r)=>process.exit(r.ok?0:1),()=>process.exit(1))"

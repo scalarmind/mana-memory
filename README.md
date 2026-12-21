@@ -44,6 +44,26 @@ The store is an embedded PostgreSQL ([PGlite](https://pglite.dev)) and a folder 
 
 ## Start in two minutes
 
+### With one prompt
+
+Paste this into Claude Code, Codex, or any agent that can run commands on your machine:
+
+```text
+Install Mana Memory on this machine and connect yourself to it.
+Mana Memory is a self-hosted memory for AI agents: https://github.com/mathieubrglt/mana-memory
+1. Check that Node.js 26 or later is installed (node -v). If it is not, stop and tell me.
+2. Clone the repository into ~/mana-memory, or pull it when it is there. Run npm ci --omit=dev in that folder.
+3. Run: node ~/mana-memory/src/cli.ts init
+4. Run: node ~/mana-memory/src/cli.ts agent add <name>, with a short lowercase name for yourself, such as claude-code or codex. When that agent exists, go on.
+5. Add an MCP server named mana, at user scope, that runs: node ~/mana-memory/src/cli.ts mcp --agent <name>
+   Claude Code: claude mcp add --scope user mana -- node ~/mana-memory/src/cli.ts mcp --agent <name>
+   Codex: codex mcp add mana -- node ~/mana-memory/src/cli.ts mcp --agent <name>
+6. Call mana_standing_instructions and follow what it returns. If you can use a new MCP server only after a restart, tell me to restart you and to say "continue the Mana Memory setup".
+Then tell me what you changed.
+```
+
+At its first session, the agent asks before it writes the Mana Memory rules into its global instruction file (`~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`). With your yes, every later session uses the memory with no prompt.
+
 ### With Docker
 
 ```sh
@@ -77,8 +97,24 @@ claude mcp add mana -- node "$PWD/src/cli.ts" mcp --agent claude-code
 
 Over stdio, the agent name selects the grant, and you need no token.
 
+For an agent that you connected by hand, paste the prompt that `node src/cli.ts prompt` prints:
+
+```text
+I have connected Mana Memory, my long-term memory, to this agent.
+Call mana_standing_instructions and follow what it returns: it carries the rules for using it, and it says when to read it again.
+```
+
 Then ask your agent: *"Remember that our API uses snake_case field names."*
 In a later session, ask it how the API names its fields.
+
+### What your agent does with it
+
+- It reads the Mana Memory rules at the start of each session.
+- Before it answers a question about your projects, decisions, or preferences, it searches the store and names the records it used.
+- It stores each decision, learning, fact, preference, and idea when it appears, under a stable key such as `learning/<slug>` or `config/<area>/<name>`.
+- When you say *"remember …"*, it stores your exact words.
+- A correction keeps the prior version.
+- It never stores a secret, a password, or a key.
 
 ## Commands
 
@@ -93,6 +129,7 @@ In a later session, ask it how the API names its fields.
 | `remember --key <key> --text <text>` | Stores a statement under a key. |
 | `search <query>` | Searches the store. |
 | `memory list` | Lists the active records. |
+| `prompt` | Prints the prompt to paste into a connected agent. |
 
 The store is in `--state`, or in `MANA_STATE`, or in `~/.mana-memory`.
 
@@ -122,13 +159,16 @@ Use the hosted service when a team shares its memory, or when you want answers w
 
 ## Limits
 
+This is version 0.3.0.
+
 - **One person.** All agents belong to the one person who runs the store. A second person needs hosted Mana.
 - **Lexical search.** Results come in lexical order. Local embeddings come in a later release.
 - **Hosted-only tools.** `mana_answer`, the session tools, `mana_memory_propose`, and `mana_evidence_feedback` return a typed gap: `{"status":"edition_gap","tool":"...","edition":"cloud"}`. A typed gap is a machine-readable statement of what the edition does not serve.
-- **One process.** One process at a time opens the store. Stop the server before you run another command on the same store.
+- **One session at a time.** One agent session or command at a time can use a store today. A second one gets "The Mana Memory store is open in another session". Close the first session, or use it.
 - **No dashboard.** You use the command line and your agents.
 - **No built-in backup.** Back up the store folder.
-- **Store format.** The store follows the PostgreSQL version of PGlite. Version 0.2.0 uses PostgreSQL 19 and cannot open a store from Mana Local 0.1.0 (PostgreSQL 18). Create a new store for 0.2.0.
+- **Scale.** On an M4 Mac, with one session at a time, a search over MCP takes about 195 ms at 10,000 records. Write time grows with the number of records. A store of one million records is not measured.
+- **Store format.** The store follows the PostgreSQL version of PGlite. Version 0.3.0 keeps the store format of 0.2.0 (PostgreSQL 19). Neither can open a store from Mana Local 0.1.0 (PostgreSQL 18). Create a new store for 0.3.0 if you come from 0.1.0.
 
 ## Your data
 
@@ -143,3 +183,4 @@ Mana Memory is source-available under the Functional Source License, Version 1.1
 Two years after the release of a version, that version is also available under the Apache License 2.0.
 
 This repository does not accept outside contributions.
+To report a security problem, see `SECURITY.md`. The changes of each version are in `CHANGELOG.md`.
