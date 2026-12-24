@@ -154,12 +154,15 @@ scoped_candidates AS MATERIALIZED (
   const precise = input.mode === 'exact_phrase'
     ? 'TRUE'
     : "b.search_vector @@ plainto_tsquery('simple', $1)";
+  // #907: only a block that its stage keeps is ranked. The AND and the phrase
+  // rank of a block without that match is 0, so only a match pays for them.
   const rank = input.mode === 'exact_phrase'
-    ? "ts_rank_cd(b.search_vector, phraseto_tsquery('simple', $2))"
+    ? "ts_rank_cd(v.search_vector, phraseto_tsquery('simple', $2))"
     : `(GREATEST(
-      ts_rank_cd(b.search_vector, plainto_tsquery('simple', $1)) * 4,
-      ts_rank_cd(b.search_vector, to_tsquery('simple', $2))
-    ) + ts_rank_cd(b.search_vector, phraseto_tsquery('simple', $1)) * 2)`;
+      CASE WHEN staged.precise_match THEN ts_rank_cd(v.search_vector, plainto_tsquery('simple', $1)) * 4 ELSE 0 END,
+      ts_rank_cd(v.search_vector, to_tsquery('simple', $2))
+    ) + CASE WHEN staged.precise_match AND v.search_vector @@ phraseto_tsquery('simple', $1)
+      THEN ts_rank_cd(v.search_vector, phraseto_tsquery('simple', $1)) * 2 ELSE 0 END)`;
   const rows = await input.database.query<BlockRow>(`
 WITH authorized_candidates AS MATERIALIZED (
   SELECT d.artifact_id, d.document_id, d.title, d.source_url,
@@ -190,11 +193,16 @@ WITH authorized_candidates AS MATERIALIZED (
 )${scopeCte},
 matched_blocks AS MATERIALIZED (
   SELECT candidates.*, b.block_id, b.ordinal, b.start_offset, b.end_offset,
-    b.text, b.content_sha256,
-    (${precise}) AS precise_match,
-    ${rank} AS block_rank
-  FROM canon.evidence_block b
-  JOIN ${candidateSource} candidates ON candidates.document_id = b.document_id
+    b.text, b.content_sha256, b.search_vector,
+    (${precise}) AS precise_match
+  FROM ${candidateSource} candidates
+  -- The planner expects one candidate, so with no statistics (PGlite never
+  -- has any) it read the whole text index again for each one: 5,000 records
+  -- took 42 s. OFFSET 0 keeps the match out of the index choice, so each
+  -- candidate reads its own blocks only.
+  CROSS JOIN LATERAL (
+    SELECT block.* FROM canon.evidence_block block WHERE block.document_id = candidates.document_id OFFSET 0
+  ) b
   WHERE ${match}
 ),
 staged_blocks AS (
@@ -202,7 +210,14 @@ staged_blocks AS (
   WHERE ${input.broad === true ? 'TRUE' : `matched_blocks.precise_match
      OR NOT EXISTS (SELECT 1 FROM matched_blocks precise WHERE precise.precise_match)`}
 )
-SELECT * FROM staged_blocks
+SELECT staged.block_id, staged.document_id, staged.artifact_id, staged.ordinal, staged.start_offset,
+  staged.end_offset, staged.text, staged.content_sha256, staged.title, staged.source_url,
+  staged.content_kind, staged.source_type, staged.connection_id, staged.speaker_id, staged.speaker_name,
+  staged.metadata_occurred_at, staged.document_created_at, staged.source_context_id,
+  ${rank} AS block_rank
+FROM staged_blocks staged
+-- Each word has the weight D already: setweight only decompresses the vector once.
+CROSS JOIN LATERAL (SELECT setweight(staged.search_vector, 'D') AS search_vector OFFSET 0) v
 ORDER BY block_rank DESC, block_id
 LIMIT ${limit + 1}`, [
     input.mode === 'exact_phrase' ? query : lexical.andText,

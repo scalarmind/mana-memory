@@ -67,6 +67,14 @@ type SelectedEvidence = { readonly block: EvidenceBlock; readonly usefulness: Ev
 
 const UNKNOWN_USEFULNESS = evidenceUsefulness({ usefulCount: 0, noValueCount: 0 });
 const MAXIMUM_DEEP_ITEMS = 3;
+// The blocks that one deep item may take; an item past the window takes one.
+const MAXIMUM_DEEP_BLOCKS = 6;
+// The answer reads only evidence blocks. Measured 2026-12-12 on three labelled
+// sets: in 16 of 24 false no-answers, the right record was in the pack past
+// the window, with no evidence. So each item past the window takes one short
+// block of at most this many tokens, from the part of the budget that the
+// compact text of the later items does not need.
+const SHORT_EVIDENCE_TOKENS = 300;
 
 function tokens(text: string): number {
   return Math.max(1, Math.ceil(text.length / 4));
@@ -111,6 +119,7 @@ export function selectEvidence(input: {
   readonly remainingTokens: number;
   readonly usefulness?: ReadonlyMap<string, EvidenceUsefulness>;
   readonly seenText?: Set<string>;
+  readonly maximumBlocks?: number;
 }): readonly SelectedEvidence[] {
   const usefulness = input.usefulness ?? new Map();
   const seenText = input.seenText ?? new Set<string>();
@@ -136,7 +145,7 @@ export function selectEvidence(input: {
   const selected: SelectedEvidence[] = [];
   let used = 0;
   for (const item of ranked) {
-    if (selected.length >= 6) break;
+    if (selected.length >= (input.maximumBlocks ?? MAXIMUM_DEEP_BLOCKS)) break;
     const normalized = normalizedEvidenceText(item.block.text);
     if (seenText.has(normalized)) continue;
     const estimate = tokens(item.block.text);
@@ -206,8 +215,8 @@ function keyedMemory(hit: SearchResult): boolean {
 // Issue #478: an answer cited a dev address from an older project record that
 // ranked first, and missed the active learning that ranked second. When a
 // keyed memory and a project record both sit in the evidence window (the
-// first `window` candidates, the ones read with evidence), the memories take
-// the first of the places that the two kinds hold there, so a memory reaches
+// first `window` candidates, the ones read with full evidence), the memories
+// take the first of the places that the two kinds hold there, so a memory reaches
 // the answer model first. Nothing moves across the window edge: a memory
 // past it stays there, and a project record in it keeps its evidence and its
 // place in the pack. Only the order changes: each candidate here came from an
@@ -227,6 +236,12 @@ function compactR0(hit: SearchResult): ContextPackItem['r0'] {
   return hit.summary === null
     ? { text: hit.excerpt, source: 'fallback' }
     : { text: hit.summary.oneLine, source: 'summary' };
+}
+
+function compactTokensOf(hit: SearchResult): number {
+  const r1 = compactR1(hit);
+  return tokens(compactR0(hit).text)
+    + (r1 === null ? 0 : tokens(r1.brief) + r1.keyElements.reduce((sum, item) => sum + tokens(item.text), 0));
 }
 
 function compactR1(hit: SearchResult): ContextPackItem['r1'] {
@@ -265,6 +280,8 @@ export async function assembleContextPack(input: {
   readonly search: (query: string) => Promise<readonly SearchResult[]>;
   readonly expand?: (seed: SearchResult) => Promise<readonly SearchResult[]>;
   readonly read: (artifactId: string) => Promise<ArtifactReadResult | null>;
+  // The authorized blocks of the items past the window; a refused one is absent.
+  readonly readBlocks: (artifactIds: readonly string[]) => Promise<ReadonlyMap<string, readonly EvidenceBlock[]>>;
   readonly usefulness?: (blockIds: readonly string[]) => Promise<ReadonlyMap<string, EvidenceUsefulness>>;
   readonly storeTrace: (facts: {
     readonly visitedNodes: readonly {
@@ -370,39 +387,67 @@ export async function assembleContextPack(input: {
   let stopReason: ContextPack['stopReason'] = ranked.length === 0 ? 'no_candidate' : 'complete';
   const queryById = new Map(input.plan.subqueries.map((subquery) => [subquery.id, subquery.text]));
   const seenEvidenceText = new Map<string, Set<string>>();
-  for (const candidate of ordered) {
+  const refused = new Set<string>();
+  // Items past the window are read in one batch: as many as the pack can hold.
+  const later = new Map<string, readonly EvidenceBlock[] | null>();
+  const usefulnessOf = async (blocks: readonly EvidenceBlock[]) => input.usefulness === undefined || blocks.length === 0
+    ? new Map<string, EvidenceUsefulness>() : await input.usefulness(blocks.map((block) => block.blockId));
+  let laterUsefulness: ReadonlyMap<string, EvidenceUsefulness> = new Map();
+  const included = ordered.filter((candidate) => decisionById.get(candidate.hit.artifactId)?.included === true);
+  for (const [index, candidate] of included.entries()) {
     if (items.length >= input.plan.budgets.results) { stopReason = 'result_budget'; break; }
-    if (!decisionById.get(candidate.hit.artifactId)?.included) continue;
     if (clock() - startedAt > input.plan.budgets.latencyMs) { stopReason = 'latency_budget'; break; }
     const r0 = compactR0(candidate.hit);
     const r1 = compactR1(candidate.hit);
-    const compactTokens = tokens(r0.text)
-      + (r1 === null ? 0 : tokens(r1.brief) + r1.keyElements.reduce((sum, item) => sum + tokens(item.text), 0));
+    const compactTokens = compactTokensOf(candidate.hit);
     if (compactTokens > input.plan.budgets.tokens - tokenEstimate) {
       tokenBudgetBlocked = true;
       continue;
     }
+    const deep = windowIds.has(candidate.hit.artifactId);
+    const remainingTokens = input.plan.budgets.tokens - tokenEstimate - compactTokens;
+    // A short block never takes the place of a later item's compact text.
+    const laterCompactTokens = deep ? 0 : included
+      .slice(index + 1, index + Math.max(0, input.plan.budgets.results - items.length))
+      .reduce((sum, later) => sum + compactTokensOf(later.hit), 0);
+    const evidenceTokens = deep ? remainingTokens
+      : Math.min(SHORT_EVIDENCE_TOKENS, remainingTokens - laterCompactTokens);
     let artifact: ArtifactReadResult | null = null;
     let evidence: readonly SelectedEvidence[] = [];
-    if (windowIds.has(candidate.hit.artifactId)) {
-      artifact = await input.read(candidate.hit.artifactId);
-      if (artifact?.evidence !== null && artifact?.evidence !== undefined) {
-        const utilities = input.usefulness === undefined
-          ? new Map<string, EvidenceUsefulness>()
-          : await input.usefulness(artifact.evidence.blocks.map((block) => block.blockId));
+    if (evidenceTokens > 0) {
+      let blocks: readonly EvidenceBlock[] | undefined;
+      if (deep) {
+        artifact = await input.read(candidate.hit.artifactId);
+        blocks = artifact?.evidence?.blocks;
+      } else {
+        if (!later.has(candidate.hit.artifactId)) {
+          const ids = included.slice(index, index + input.plan.budgets.results - items.length)
+            .map((item) => item.hit.artifactId);
+          const held = await input.readBlocks(ids);
+          for (const id of ids) later.set(id, held.get(id) ?? null);
+          laterUsefulness = await usefulnessOf([...held.values()].flat());
+        }
+        // The search named this item, but the authorized read refused it. It
+        // leaves the pack and the trace, not only its evidence.
+        const held = later.get(candidate.hit.artifactId) ?? null;
+        if (held === null) { refused.add(candidate.hit.artifactId); continue; }
+        blocks = held;
+      }
+      if (blocks !== undefined) {
+        const utilities = deep ? await usefulnessOf(blocks) : laterUsefulness;
         const evidenceGroup = candidate.hit.family?.rootArtifactId ?? candidate.hit.artifactId;
         const groupText = seenEvidenceText.get(evidenceGroup) ?? new Set<string>();
         seenEvidenceText.set(evidenceGroup, groupText);
         evidence = selectEvidence({
-          blocks: artifact.evidence.blocks,
+          blocks,
           queries: [...candidate.ranks.keys()].map((id) => queryById.get(id) ?? '').filter((query) => query !== ''),
-          remainingTokens: input.plan.budgets.tokens - tokenEstimate - compactTokens,
+          remainingTokens: evidenceTokens,
           usefulness: utilities, seenText: groupText,
+          maximumBlocks: deep ? MAXIMUM_DEEP_BLOCKS : 1,
         });
       }
     }
-    const evidenceTokens = evidence.reduce((sum, item) => sum + tokens(item.block.text), 0);
-    const itemTokens = compactTokens + evidenceTokens;
+    const itemTokens = compactTokens + evidence.reduce((sum, item) => sum + tokens(item.block.text), 0);
     tokenEstimate += itemTokens;
     items.push({
       artifactId: candidate.hit.artifactId, documentId: candidate.hit.documentId, title: candidate.hit.title,
@@ -437,12 +482,13 @@ export async function assembleContextPack(input: {
     evidenceBlockIds: item.evidence.map((block) => block.blockId),
     usefulness: item.evidence.map((block) => ({ blockId: block.blockId, ...block.usefulness })),
   }));
+  const admission = decisions.filter((item) => !refused.has(item.artifactId));
   const traceId = await input.storeTrace({
-    visitedNodes: ranked.map((item) => ({
+    visitedNodes: ranked.filter((item) => !refused.has(item.hit.artifactId)).map((item) => ({
       artifactId: item.hit.artifactId, rankSignal: candidateScore(item),
       interestShadow: item.hit.interest?.normalizedScore ?? null,
     })),
-    decisions, selectedEvidence, contextTokenCount: tokenEstimate, stageLatencyMs: stage, stopReason, errors,
+    decisions: admission, selectedEvidence, contextTokenCount: tokenEstimate, stageLatencyMs: stage, stopReason, errors,
   });
   return {
     requestId: input.plan.requestId, traceId, items, families: familyComposition(items),
@@ -450,6 +496,6 @@ export async function assembleContextPack(input: {
       matchedSubqueryIds: [...matched].sort(),
       unresolvedSubqueryIds: input.plan.subqueries.map((item) => item.id).filter((id) => !matched.has(id)),
     },
-    tokenEstimate, stopReason, admission: decisions,
+    tokenEstimate, stopReason, admission,
   };
 }

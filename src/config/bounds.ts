@@ -29,11 +29,9 @@ export type RetrievalBounds = {
   readonly batchMemoryEntries: number;
   readonly batchMemoryBytes: number;
   readonly batchDeadlineMs: number;
-  // One export (Move 139): how often a tenant may take a copy, how many
-  // project records one archive carries, and when it stops and says what it
-  // left out rather than being killed by the function timeout.
+  // One export (Move 139, #908): how long a click returns the last export
+  // of the person, and how long one slice of an export reads.
   readonly exportCooldownMs: number;
-  readonly exportRecords: number;
   readonly exportDeadlineMs: number;
   // One judgment call (JEV-01, Move 161): how long a consumer waits for one
   // provider before the failsafe moves on, and how long a provider that
@@ -113,15 +111,11 @@ export const RETRIEVAL_BOUND_DEFINITIONS: Readonly<Record<keyof RetrievalBounds,
   },
   exportCooldownMs: {
     key: 'MANA_EXPORT_COOLDOWN_MS', defaultValue: 120_000, minimum: 0, maximum: 86_400_000, unit: 'ms',
-    purpose: 'how long after one export a tenant waits for the next, so a click cannot be repeated into a bill',
-  },
-  exportRecords: {
-    key: 'MANA_EXPORT_RECORDS', defaultValue: 2_000, minimum: 100, maximum: 50_000, unit: 'calls',
-    purpose: 'project records one archive carries, with the rest counted and named',
+    purpose: 'how long a click returns the last export of the person and reads nothing, so it cannot be repeated into a bill',
   },
   exportDeadlineMs: {
-    key: 'MANA_EXPORT_DEADLINE_MS', defaultValue: 20_000, minimum: 1_000, maximum: 300_000, unit: 'ms',
-    purpose: 'when an export stops reading and says what it left out, inside the function timeout',
+    key: 'MANA_EXPORT_DEADLINE_MS', defaultValue: 8_000, minimum: 1_000, maximum: 20_000, unit: 'ms',
+    purpose: 'when one slice of an export stops reading, so the page shows progress and the call ends inside the request deadline',
   },
   judgmentTimeoutMs: {
     key: 'MANA_JUDGMENT_TIMEOUT_MS', defaultValue: 2_000, minimum: 200, maximum: 30_000, unit: 'ms',

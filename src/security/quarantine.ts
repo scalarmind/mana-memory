@@ -1,5 +1,5 @@
 import { checkContent } from './content-checks.ts';
-import { appendEvent } from '../storage/repository.ts';
+import { appendEvent, lockTenantLedger } from '../storage/repository.ts';
 import type { DatabaseClient, DatabaseTransaction } from '../storage/database.ts';
 import type { BlobStore } from '../storage/blob-store.ts';
 
@@ -60,9 +60,13 @@ export async function releaseQuarantinedArtifact(input: {
   readonly now: string;
 }): Promise<QuarantineReleaseResult> {
   return input.database.transaction(async (transaction) => {
+    // The lock comes before the state read. Without it, a quarantine that
+    // commits between the read and the update is cleared by this release.
+    await lockTenantLedger(transaction);
     const artifact = await transaction.query<{
       blob_sha256: string; security_status: string; deleted_seq: number | bigint | null;
-    }>(`SELECT blob_sha256, security_status, deleted_seq
+      native_metadata: unknown;
+    }>(`SELECT blob_sha256, security_status, deleted_seq, native_metadata
         FROM canon.artifact WHERE artifact_id = $1`, [input.artifactId]);
     const row = artifact.rows[0];
     if (row === undefined) throw new Error('The artifact is not available.');
@@ -70,8 +74,8 @@ export async function releaseQuarantinedArtifact(input: {
     if (row.security_status !== 'QUARANTINED') {
       throw new Error('The artifact is not in quarantine.');
     }
-    const document = await transaction.query<{ body: string; links: unknown }>(
-      'SELECT body, links FROM canon.document_version WHERE artifact_id = $1',
+    const document = await transaction.query<{ title: string; body: string; links: unknown }>(
+      'SELECT title, body, links FROM canon.document_version WHERE artifact_id = $1',
       [input.artifactId],
     );
     const held = document.rows[0];
@@ -79,9 +83,17 @@ export async function releaseQuarantinedArtifact(input: {
     const bytes = await input.blobStore.get(row.blob_sha256);
     // Capture already validated the size against its source maximum, so the
     // release re-check accepts the stored size instead of the 2 MiB default.
+    // The review of #612 (#619): a local note is checked as capture checked
+    // it: the title and the full text, front matter included.
+    const metadata = row.native_metadata;
+    const localNote = typeof metadata === 'object' && metadata !== null
+      && (metadata as { content_kind?: unknown }).content_kind === 'local_file';
+    const text = localNote
+      ? `${held.title}\n${new TextDecoder('utf-8', { fatal: true }).decode(bytes).normalize('NFC').trim()}`
+      : held.body;
     const verdict = checkContent({
       bytes,
-      text: held.body,
+      text,
       links: Array.isArray(held.links)
         ? held.links.filter((item): item is string => typeof item === 'string') : [],
       maximumBytes: bytes.byteLength,

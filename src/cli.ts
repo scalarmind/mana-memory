@@ -1,41 +1,59 @@
 #!/usr/bin/env node
 // Mana Memory: the command line of the one-person edition.
+import { realpathSync } from 'node:fs';
+import { stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import {
-  grantLocalAgentMana, initializeMana, listMemoriesMana, rememberInteractionMana, revokeLocalAgentMana, searchMana, verifyLedgerMana,
-} from './application.ts';
+import { initializeMana } from './application.ts';
 import { readRetrievalBounds } from './config/bounds.ts';
-import { actingAgentOf, agentName, newAgentToken, readAgents, tokenSha256, writeAgents } from './local/agents.ts';
+import { MEMORY_TYPES, runAdminCommand, type AdminRequest, type AdminResults, type ExportView, type MemoryType } from './local/admin-commands.ts';
+import { requestAdminSocket } from './local/admin-socket.ts';
+import { CONTAINER_EXPORT_HINT, settleExports } from './local/export-folder.ts';
+import { forgetJudgeToken, JUDGE_TOKEN_VARIABLE, SENT, storeJudgeToken, type JudgeView } from './local/judge.ts';
+import { readAnswer, readHidden } from './local/prompt.ts';
+import { agentName, newAgentToken, readAgents, tokenSha256, tokenVariable } from './local/agents.ts';
+import {
+  assertPort, installService, realServiceHost, serviceOf, serviceStatus, serviceUrl, uninstallService, type ServiceHost,
+} from './local/service.ts';
 import { explainStoreFailure } from './local/store-version.ts';
-import { connectCommands, connectedPrompt } from './mcp/connect-prompt.ts';
-import { LOCAL_HTTP_PORT, startLocalHttpServer } from './mcp/local-http.ts';
+import { connectCommands, connectHttpCommands, connectedPrompt, shellWord } from './mcp/connect-prompt.ts';
+import { LOCAL_HTTP_PORT, publishedPort, startLocalHttpServer } from './mcp/local-http.ts';
 import { startManaMcpServer } from './mcp/server.ts';
-import { sha256Hex } from './knowledge/artifact-identity.ts';
 import { assertPrivateStateDirectory } from './storage/state-directory.ts';
 import { LOCAL_PERSON } from './application.ts';
 
-const MEMORY_TYPES = ['event', 'preference', 'entity_state', 'case'] as const;
-type MemoryType = typeof MEMORY_TYPES[number];
 
 const USAGE = `Mana Memory: a memory store for your AI agents, on your machine.
 
 Usage: mana <command> [options]
 
   init                         Create the store.
-  agent add <name>             Give an agent access; prints its token once.
+  agent add <name>             Give an agent access; prints its token once
+                               (--transport http|stdio; http when the service runs this store).
   agent list                   List the agents.
   agent remove <name>          Remove an agent's token.
   mcp --agent <name>           Serve MCP over stdio for one agent.
   serve [--host H] [--port P]  Serve MCP over HTTP at /mcp (default 127.0.0.1:${LOCAL_HTTP_PORT}).
+  service install [--port P]   Run serve as a macOS launchd service, at login and after a crash.
+  service uninstall            Stop the service and remove its launchd file.
+  service status               Show whether the service runs, its pid and its port.
   remember --key K --text T    Store a statement under a key (--title, --type).
   search <query>               Search the store.
   memory list [--prefix P]     List the active records.
+  export folder <path>         Keep your memories as files in <path>/Mana Memory.
+  export now                   Write the export folder now.
+  export status                Show the export folder and its last export.
+  export off                   Stop the export; the files stay.
+  judge token                  Give your TypeSafe token and turn judged search on (typed or piped, never shown).
+  judge on | off | status      Turn judged search on or off, or show it.
+  judge test                   Ask TypeSafe one fixed question to test the token.
+  judge forget                 Delete the stored token and turn judged search off.
+  settings                     Print a link to the settings page of the running server.
   prompt                       Print the prompt to paste into a connected agent.
   verify                       Check every event of the store's ledger.
 
-The store is in --state, or MANA_STATE, or ~/.mana-memory.`;
+The store is in --state, or MANA_STATE, or ~/.mana-memory. An empty MANA_STATE counts as unset.`;
 
 type Output = { readonly log: (line: string) => void; readonly error: (line: string) => void };
 
@@ -45,6 +63,11 @@ function optionValue(args: readonly string[], name: string): string | undefined 
   const value = args[index + 1];
   if (value === undefined || value.startsWith('--')) throw new Error(`The ${name} option needs a value.`);
   return value;
+}
+
+function portOf(args: readonly string[], environment: Readonly<Record<string, string | undefined>>): number {
+  const portText = optionValue(args, '--port') ?? environment['MANA_PORT'];
+  return assertPort(portText === undefined ? LOCAL_HTTP_PORT : Number(portText));
 }
 
 function required(args: readonly string[], name: string): string {
@@ -58,28 +81,86 @@ function words(args: readonly string[]): readonly string[] {
   const out: string[] = [];
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index] as string;
+    if (arg === '--yes') continue;
     if (arg.startsWith('--')) index += 1;
     else out.push(arg);
   }
   return out;
 }
 
+function firstLine(text: string): string {
+  const line = text.trim().split('\n')[0]?.trim() ?? '';
+  return line.length <= 80 ? line : `${line.slice(0, 79).trimEnd()}…`;
+}
+
+async function exists(path: string): Promise<boolean> {
+  return stat(path).then(() => true, (error: unknown) => (error as { code?: unknown }).code !== 'ENOENT');
+}
+
 // The path of this file, for the commands that start the stdio server.
 const CLI_PATH = fileURLToPath(import.meta.url);
 
-// The store folder the person named, or undefined for the default one.
+// The store folder the person named, or undefined for the default one. An
+// empty MANA_STATE counts as unset, and an empty --state is refused:
+// resolve('') is the current folder, and init would take it (#1125).
 function stateOption(args: readonly string[], environment: Readonly<Record<string, string | undefined>>): string | undefined {
-  return optionValue(args, '--state') ?? environment['MANA_STATE'];
+  const option = optionValue(args, '--state');
+  if (option !== undefined && option.trim() === '') throw new Error('The --state option needs a folder.');
+  const variable = environment['MANA_STATE'];
+  return option ?? (variable === undefined || variable.trim() === '' ? undefined : variable);
 }
 
 export function stateDirectoryOf(args: readonly string[], environment: Readonly<Record<string, string | undefined>>): string {
-  return resolve(optionValue(args, '--state') ?? environment['MANA_STATE'] ?? resolve(homedir(), '.mana-memory'));
+  return resolve(stateOption(args, environment) ?? resolve(homedir(), '.mana-memory'));
+}
+
+// A store command goes to the running server when one answers on the admin
+// socket, and else opens the store here. A store that another process holds
+// without a socket fails with the name of that process.
+async function storeCommand<R extends AdminRequest>(stateDirectory: string, request: R): Promise<AdminResults[R['verb']]> {
+  const paths = await assertPrivateStateDirectory(stateDirectory);
+  const answered = await requestAdminSocket(paths.root, request);
+  if (answered !== undefined) return answered.result as AdminResults[R['verb']];
+  try {
+    return await runAdminCommand(stateDirectory, request);
+  } finally {
+    await settleExports();
+  }
+}
+
+// The export folder in a few lines, and whether its last export is good.
+function showExport(view: ExportView, output: Output, inContainer: boolean): number {
+  if (view === null) {
+    output.log(`No export folder is set. ${inContainer ? CONTAINER_EXPORT_HINT : 'Next: mana export folder <path>'}`);
+    return 0;
+  }
+  output.log(`folder: ${view.folder}`);
+  const { status } = view;
+  if (status !== null && status.at !== '') {
+    output.log(`last export: ${status.at}`);
+    output.log(`memories: ${status.memories}`);
+    if (status.restricted > 0) output.log(`not exported (restricted): ${status.restricted}`);
+    if (status.keptCount > 0) output.log(`files left as they are: ${status.keptCount}`);
+    for (const kept of status.kept) output.log(`  ${kept.path} (${kept.reason === 'edited' ? 'you changed it' : 'a file of yours has this name; rename it'})`);
+  }
+  if (status?.problem === undefined) return 0;
+  output.error(`problem: ${status.problem}`);
+  return 1;
+}
+
+function showJudge(view: JudgeView, output: Output): number {
+  output.log(`judged search: ${view.on ? 'on' : 'off'}`);
+  output.log(`token: ${view.token}${view.source === 'environment' ? ` (${JUDGE_TOKEN_VARIABLE})` : ''}`);
+  if (view.problem === undefined) return 0;
+  output.error(`problem: ${view.problem}`);
+  return 1;
 }
 
 export async function main(
   args: readonly string[],
   environment: Readonly<Record<string, string | undefined>> = process.env,
   output: Output = { log: (line) => console.log(line), error: (line) => console.error(line) },
+  service: ServiceHost = realServiceHost(),
 ): Promise<number> {
   const [command, sub, name] = words(args);
   if (command === undefined || command === 'help' || args.includes('--help')) {
@@ -96,31 +177,38 @@ export async function main(
       return 0;
     }
     if (command === 'agent' && sub === 'add' && name !== undefined) {
-      const paths = await assertPrivateStateDirectory(stateDirectory);
-      const agents = await readAgents(paths.root);
       const held = agentName(name);
-      if (agents.some((agent) => agent.name === held)) throw new Error(`The agent ${held} exists. Remove it first to issue a new token.`);
-      const actingAgent = actingAgentOf(held);
-      const grant = await grantLocalAgentMana({ stateDirectory, actingAgent });
+      // The token stays in this process; the store keeps only its hash.
       const token = newAgentToken();
-      await writeAgents(paths.root, [...agents, {
-        name: held, actingAgent, grantId: grant.grantId, tokenSha256: tokenSha256(token), createdAt: new Date().toISOString(),
-      }]);
+      const transport = optionValue(args, '--transport');
+      if (transport !== undefined && transport !== 'http' && transport !== 'stdio') throw new Error('The --transport option is http or stdio.');
+      const running = transport === 'stdio' ? undefined : await serviceOf(service, stateDirectory);
+      // Every input is checked before the store changes: a failure after the
+      // write would leave an agent whose token nobody saw.
+      // In a container, the agent runs on the machine and reaches the
+      // published port; a stdio command would name a path inside the image.
+      const url = running !== undefined ? serviceUrl(running.host, running.port)
+        : environment['MANA_IN_CONTAINER'] === '1' ? serviceUrl('127.0.0.1', publishedPort(environment))
+        : transport === 'http' ? serviceUrl('127.0.0.1', portOf(args, environment)) : undefined;
+      await storeCommand(stateDirectory, { verb: 'agent-add', name: held, tokenSha256: tokenSha256(token) });
       output.log(`Agent ${held} added.`);
+      if (url !== undefined) {
+        output.log('Token (shown once), as the line for your shell profile:');
+        output.log(`  export ${tokenVariable(held)}=${token}`);
+        output.log('');
+        output.log(`Connect it over HTTP to ${url}, from a shell that has the line above:`);
+        for (const line of connectHttpCommands({ url, agent: held })) output.log(`  ${line}`);
+        output.log('');
+        output.log('Then paste this into the agent (mana prompt prints it again):');
+        output.log(connectedPrompt());
+        return 0;
+      }
       output.log(`Token (shown once): ${token}`);
       output.log('');
-      // In the container, the agent runs on the machine and reaches the
-      // published port; a stdio command would name a path inside the image.
-      if (environment['MANA_IN_CONTAINER'] === '1') {
-        output.log('Connect it over HTTP once the server runs (docker compose up -d):');
-        output.log(`  Claude Code: claude mcp add --transport http mana http://127.0.0.1:${LOCAL_HTTP_PORT}/mcp --header "Authorization: Bearer <token>"`);
-        output.log(`  Other:       an HTTP MCP server at http://127.0.0.1:${LOCAL_HTTP_PORT}/mcp with the header Authorization: Bearer <token>`);
-      } else {
-        output.log('Connect it over stdio (no token needed):');
-        const named = stateOption(args, environment) === undefined ? {} : { stateDirectory };
-        for (const line of connectCommands({ cli: CLI_PATH, agent: held, ...named })) output.log(`  ${line}`);
-        output.log(`Or over HTTP: run mana serve, and send the token as a bearer token to http://127.0.0.1:${LOCAL_HTTP_PORT}/mcp.`);
-      }
+      output.log('Connect it over stdio (no token needed):');
+      const named = stateOption(args, environment) === undefined ? {} : { stateDirectory };
+      for (const line of connectCommands({ cli: CLI_PATH, agent: held, ...named })) output.log(`  ${line}`);
+      output.log('Or over HTTP, for several sessions at once: run mana service install, then add an agent with --transport http.');
       output.log('');
       output.log('Then paste this into the agent (mana prompt prints it again):');
       output.log(connectedPrompt());
@@ -132,14 +220,7 @@ export async function main(
       return 0;
     }
     if (command === 'agent' && sub === 'remove' && name !== undefined) {
-      const paths = await assertPrivateStateDirectory(stateDirectory);
-      const agents = await readAgents(paths.root);
-      const removed = agents.find((agent) => agent.name === name);
-      if (removed === undefined) throw new Error(`No agent is named ${name}.`);
-      // The grant goes first: when the token write fails after it, the token
-      // reaches a revoked grant and opens nothing.
-      await revokeLocalAgentMana({ stateDirectory, grantId: removed.grantId });
-      await writeAgents(paths.root, agents.filter((agent) => agent !== removed));
+      await storeCommand(stateDirectory, { verb: 'agent-remove', name });
       output.log(`Agent ${name} removed. Its grant is revoked and its token no longer opens the store.`);
       return 0;
     }
@@ -154,9 +235,9 @@ export async function main(
       return 0;
     }
     if (command === 'serve') {
-      const portText = optionValue(args, '--port') ?? environment['MANA_PORT'];
-      const port = portText === undefined ? LOCAL_HTTP_PORT : Number(portText);
-      if (!Number.isInteger(port) || port < 1 || port > 65_535) throw new Error('The port must be a number from 1 to 65535.');
+      // A container starts with an empty volume: its first start makes the store.
+      if (environment['MANA_IN_CONTAINER'] === '1' && !await exists(stateDirectory)) await initializeMana(stateDirectory);
+      const port = portOf(args, environment);
       const host = optionValue(args, '--host') ?? environment['MANA_HOST'] ?? '127.0.0.1';
       const handle = await startLocalHttpServer({ stateDirectory, host, port, bounds: readRetrievalBounds(environment) });
       output.log(`Mana Memory MCP is listening on ${host}:${handle.port}/mcp.`);
@@ -165,43 +246,120 @@ export async function main(
       process.once('SIGTERM', stop);
       return 0;
     }
+    if (command === 'service' && sub === 'install') {
+      const paths = await assertPrivateStateDirectory(stateDirectory);
+      const host = optionValue(args, '--host') ?? environment['MANA_HOST'] ?? '127.0.0.1';
+      const installed = await installService(service, { cli: CLI_PATH, stateDirectory, host, port: portOf(args, environment) });
+      output.log(`Mana Memory runs as a service at ${installed.url}, now and at each login (${installed.path}).`);
+      output.log(`Its log is ${resolve(paths.root, 'serve.log')}. Next: mana agent add <name>`);
+      return 0;
+    }
+    if (command === 'service' && sub === 'uninstall') {
+      const removed = await uninstallService(service);
+      output.log(removed.removed ? 'The Mana Memory service is stopped and removed.' : 'No Mana Memory service is installed.');
+      return 0;
+    }
+    if (command === 'service' && sub === 'status') {
+      const status = await serviceStatus(service);
+      output.log(`installed: ${status.installed ? 'yes' : 'no'}`);
+      output.log(`loaded: ${status.loaded ? 'yes' : 'no'}`);
+      output.log(`running: ${status.running ? 'yes' : 'no'}`);
+      if (status.pid !== undefined) output.log(`pid: ${status.pid}`);
+      if (status.plan !== undefined) {
+        output.log(`port: ${status.plan.port}`);
+        output.log(`url: ${serviceUrl(status.plan.host, status.plan.port)}`);
+        output.log(`store: ${status.plan.stateDirectory}`);
+      }
+      if (status.problem !== undefined) {
+        output.log(`problem: ${status.problem}`);
+        output.log(`repair: ${['node', CLI_PATH, 'service', 'install', ...(status.repair ?? [])].map(shellWord).join(' ')}`);
+      }
+      return status.running && status.problem === undefined ? 0 : 1;
+    }
     if (command === 'remember') {
       const memoryKey = required(args, '--key');
       const text = required(args, '--text');
       const memoryType = (optionValue(args, '--type') ?? 'case') as MemoryType;
       if (!MEMORY_TYPES.includes(memoryType)) throw new Error(`The --type option is one of ${MEMORY_TYPES.join(', ')}.`);
-      const title = optionValue(args, '--title');
-      const stored = await rememberInteractionMana({
-        stateDirectory, memoryType, text, memoryKey,
-        interactionId: `cli-${sha256Hex(`${memoryKey}\n${text}`).slice(0, 24)}`,
-        ...(title === undefined ? {} : { title }),
+      // Without a title, the first line of the text names the record in lists and files.
+      const title = optionValue(args, '--title') ?? firstLine(text);
+      const stored = await storeCommand(stateDirectory, {
+        verb: 'remember', memoryType, text, memoryKey, ...(title === '' ? {} : { title }),
       });
-      output.log(JSON.stringify({ artifactId: stored.artifactId, outcome: stored.outcome, memoryKey }, null, 2));
+      output.log(JSON.stringify(stored, null, 2));
       return 0;
     }
     if (command === 'search' && sub !== undefined) {
       const query = words(args).slice(1).join(' ');
-      const results = await searchMana({ stateDirectory, query });
-      output.log(JSON.stringify(results.slice(0, 10).map((result) => ({
-        artifactId: result.artifactId, title: result.title, excerpt: result.excerpt,
-      })), null, 2));
+      const { results, judgment } = await storeCommand(stateDirectory, { verb: 'search', query });
+      output.log(JSON.stringify(results, null, 2));
+      // Beside the results, so a program still reads one JSON list.
+      output.error(judgment);
       return 0;
     }
     if (command === 'memory' && sub === 'list') {
       const prefix = optionValue(args, '--prefix');
-      const memories = await listMemoriesMana({
-        stateDirectory, state: 'active', limit: 100, ...(prefix === undefined ? {} : { memoryKeyPrefix: prefix }),
-      });
+      const memories = await storeCommand(stateDirectory, { verb: 'memory-list', ...(prefix === undefined ? {} : { prefix }) });
       for (const memory of memories) output.log(`${memory.memoryKey ?? '-'}\t${memory.title ?? ''}`);
       return 0;
     }
+    if (command === 'export') {
+      const inContainer = environment['MANA_IN_CONTAINER'] === '1';
+      if (sub === 'folder' && name !== undefined) {
+        // The shell of the person resolves the path, not the running server.
+        return showExport(await storeCommand(stateDirectory, { verb: 'export-folder', path: name.startsWith('~') ? name : resolve(name) }), output, inContainer);
+      }
+      if (sub === 'now' || sub === 'status' || sub === 'off') {
+        const view = await storeCommand(stateDirectory, { verb: `export-${sub}` });
+        if (sub === 'off' && view === null) {
+          output.log('The export is off. Its files stay in the folder.');
+          return 0;
+        }
+        return showExport(view, output, inContainer);
+      }
+    }
+    if (command === 'judge') {
+      if (sub === 'token') {
+        output.log(SENT);
+        await storeJudgeToken(stateDirectory, await readHidden('TypeSafe token (not shown, Ctrl-C to stop): '));
+        output.log((await storeCommand(stateDirectory, { verb: 'judge-test' })).line);
+        return showJudge(await storeCommand(stateDirectory, { verb: 'judge-status' }), output);
+      }
+      if (sub === 'forget') {
+        await forgetJudgeToken(stateDirectory, environment);
+        output.log(`The stored token is deleted.${(environment[JUDGE_TOKEN_VARIABLE] ?? '') === '' ? '' : ` ${JUDGE_TOKEN_VARIABLE} still holds one.`}`);
+        return 0;
+      }
+      if (sub === 'on') {
+        output.log(SENT);
+        if (!args.includes('--yes') && await readAnswer('Turn on judged search? Type yes: ') !== 'yes') {
+          output.log('Judged search stays as it was. Without a terminal, add --yes.');
+          return 1;
+        }
+        const view = await storeCommand(stateDirectory, { verb: 'judge-on' });
+        output.log((await storeCommand(stateDirectory, { verb: 'judge-test' })).line);
+        return showJudge(view, output);
+      }
+      if (sub === 'off' || sub === 'status') return showJudge(await storeCommand(stateDirectory, { verb: `judge-${sub}` }), output);
+      if (sub === 'test') {
+        const tested = await storeCommand(stateDirectory, { verb: 'judge-test' });
+        output.log(tested.line);
+        return tested.works ? 0 : 1;
+      }
+    }
+    if (command === 'settings') {
+      const { url } = await storeCommand(stateDirectory, { verb: 'settings-link' });
+      output.log(url);
+      output.log('The link opens one time, in the next 5 minutes.');
+      return 0;
+    }
     if (command === 'verify') {
-      const walked = await verifyLedgerMana({ stateDirectory });
+      const walked = await storeCommand(stateDirectory, { verb: 'verify' });
       if (walked.ok) {
         output.log(`The ledger is intact: ${walked.events} events.`);
         return 0;
       }
-      output.error(`The ledger is broken at event ${walked.brokenAt.toString()} (${walked.rule}).`);
+      output.error(`The ledger is broken at event ${walked.brokenAt} (${walked.rule}).`);
       return 1;
     }
     if (command === 'prompt') {
@@ -211,12 +369,17 @@ export async function main(
     output.error(USAGE);
     return 2;
   } catch (failure) {
+    if (stateDirectory !== undefined && !await exists(stateDirectory)) {
+      output.error(`There is no Mana Memory store at ${stateDirectory}. Run: mana init`);
+      return 1;
+    }
     const error = await explainStoreFailure(stateDirectory, failure);
     output.error(error instanceof Error ? error.message : 'Mana Memory failed with an unknown error.');
     return 1;
   }
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+// A link to this file, such as the `mana` of the container, runs it too.
+if (process.argv[1] !== undefined && fileURLToPath(import.meta.url) === realpathSync(process.argv[1])) {
   process.exitCode = await main(process.argv.slice(2));
 }

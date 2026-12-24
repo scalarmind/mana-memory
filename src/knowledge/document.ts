@@ -30,14 +30,18 @@ function normalizedLineEndings(value: string): string {
   return value.replace(/\r\n?/g, '\n').normalize('NFC');
 }
 
+// The title of a text that has none: its first line with content.
+export function firstLineTitle(text: string): string {
+  return text.split('\n').find((line) => line.trim() !== '')?.trim().slice(0, 120) ?? '';
+}
+
 export function normalizeDocument(input: Omit<CanonicalDocument, 'documentId' | 'body' | 'title' | 'links'> & {
   readonly body: string;
   readonly title?: string;
   readonly links?: readonly string[];
 }): CanonicalDocument {
   const body = normalizedLineEndings(input.body);
-  const firstLine = body.split('\n').find((line) => line.trim() !== '')?.trim() ?? '';
-  const title = normalizedLineEndings(input.title?.trim() || firstLine.slice(0, 120) || 'Untitled X post');
+  const title = normalizedLineEndings(input.title?.trim() || firstLineTitle(body) || 'Untitled X post');
   const links = [...new Set((input.links ?? []).map((link) => link.trim()).filter((link) => link !== ''))].sort();
   return {
     documentId: `doc_${sha256Hex(`akh:document:v1:${input.artifactId}`).slice(0, 40)}`,

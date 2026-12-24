@@ -27,6 +27,12 @@ export function actingAgentOf(name: string): string {
   return `agent:${agentName(name)}`;
 }
 
+// The environment variable that holds an agent's token in the person's shell.
+// Two names can map to one variable; agent add refuses the second of them.
+export function tokenVariable(name: string): string {
+  return `MANA_TOKEN_${agentName(name).toUpperCase().replaceAll(/[^A-Z0-9]/gu, '_')}`;
+}
+
 export function newAgentToken(): string {
   return `${TOKEN_PREFIX}${randomBytes(32).toString('base64url')}`;
 }

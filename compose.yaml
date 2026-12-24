@@ -1,13 +1,21 @@
 services:
   mana:
     build: .
-    image: mana-memory:0.3.0
+    image: mana-memory:0.4.0
     # The port is published on this machine only. Do not change 127.0.0.1.
+    # When 8765 is taken, set MANA_PORT in a file named .env here.
     ports:
-      - "127.0.0.1:8765:8765"
+      - "127.0.0.1:${MANA_PORT:-8765}:8765"
     volumes:
       - mana-data:/data
+      # The export folder: set MANA_EXPORT_FOLDER in a file named .env here,
+      # such as MANA_EXPORT_FOLDER=~/Documents. Unset, nothing is exported.
+      - ${MANA_EXPORT_FOLDER:-mana-export}:/export
+    environment:
+      MANA_PUBLISHED_PORT: ${MANA_PORT:-8765}
+      MANA_EXPORT_FOLDER: ${MANA_EXPORT_FOLDER:-}
     restart: unless-stopped
 
 volumes:
   mana-data:
+  mana-export:

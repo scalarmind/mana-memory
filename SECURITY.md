@@ -26,6 +26,6 @@ These problems are in scope:
 - An agent reads or changes a record that its grant does not allow.
 - A removed agent or a revoked token still opens the store.
 - The HTTP server accepts a request without a valid bearer token.
-- Mana Memory sends data from your machine.
+- Mana Memory sends data from your machine, other than what judged search sends when you turn it on.
 
 A problem that needs an attacker who already controls your user account or the store folder is out of scope.

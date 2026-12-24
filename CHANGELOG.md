@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.4.0 (December 2026)
+
+- Export folder: `export folder <path>` keeps one Markdown file for each memory in a folder `Mana Memory` that it makes in the folder you name, and updates it after each change. It never changes a file that Mana Memory did not write.
+- `settings` opens a settings page of the running server.
+- Judged search: give your own TypeSafe token with `judge token` or on the settings page, and the jev model orders the first 20 results. It is off by default and shows what it sends. Confidential and restricted memories never leave.
+- Better search with no model: a word finds its other forms, its translation between French and English, and the memory key, and a rare word weighs more than a common one (BM25). On a synthetic set of 2,000 memories in two languages, the right one is in the first five results for 43.9% of 212 questions, up from 26.9%.
+- Docker: `docker compose up -d` makes the store, `docker compose exec mana mana <command>` runs a command, and `MANA_PORT` in `.env` changes the port. `agent add` prints commands that are ready to paste, for Codex too.
+- A command on a store that is not there says to run `init`. `remember` on the command line with no `--title` takes the first line of the text as the title.
+- A correction by an agent without a title keeps the title of its record. On the command line, `remember` with no `--title` takes the first line again.
+- A container that was killed starts again on its store. Before, its own lock refused it with "open in another session (pid 1)". Two containers on one volume are still refused.
+- On a Mac, Mana Memory starts again after a restart. Before, it refused with "open in another session" when another program had the process number of its old lock.
+- A Mac and a container that share one store folder refuse each other. A container that starts just after the Mac closed the store waits up to a second.
+- When several sessions start at once on a left lock, only one opens the store.
+- Same store format as 0.3.0 and 0.2.0.
+
 ## 0.3.0 (December 2026)
 
 - One-prompt install: paste one prompt into Claude Code, Codex, or another agent, and it installs Mana Memory and connects itself.

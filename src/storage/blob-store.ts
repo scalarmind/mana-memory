@@ -62,8 +62,11 @@ export class FileBlobStore implements BlobStore {
     try {
       await unlink(this.pathFor(sha256));
       return true;
-    } catch {
-      return false;
+    } catch (error) {
+      // Only an absent file is erased already. Any other error means that the
+      // bytes are still here, and the caller must not record an erasure.
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+      throw error;
     }
   }
 

@@ -7,6 +7,7 @@
 
 import { boundProblem, RETRIEVAL_BOUND_DEFINITIONS } from './bounds.ts';
 import { parseWitnessLockPeriods } from '../audit/ledger-witness.ts';
+import { allowedHostsProblem } from './allowed-hosts.ts';
 
 export type EnvironmentIssue = {
   readonly key: string;
@@ -48,6 +49,9 @@ export const ENVIRONMENT_CATALOG: Readonly<Record<string, Validator>> = Object.f
   // Store binding
   MANA_STATE_DIRECTORY: absolutePath,
   MANA_DATABASE_URL: postgresUrl,
+  // A company Postgres signed by its own CA (company edition): a PEM file the
+  // server certificate is verified against. Unset keeps the bundled RDS roots.
+  MANA_DATABASE_CA_FILE: absolutePath,
   MANA_TENANT_ID: tenantId,
   // The public demo tenant (issue #176). The demo lane checks the demo pattern at use.
   MANA_DEMO_TENANT_ID: tenantId,
@@ -61,6 +65,8 @@ export const ENVIRONMENT_CATALOG: Readonly<Record<string, Validator>> = Object.f
   MANA_OAUTH_AUTHORIZATION_SERVER: httpsUrl,
   // Issue #319: 1 admits command-line tokens (no audience) on an OAuth host.
   MANA_MCP_COMMAND_LINE_TOKENS: flag,
+  // Exact host[:port] values the mcp-http Host check accepts (#1127).
+  MANA_ALLOWED_HOSTS: allowedHostsProblem,
   MANA_CLERK_ISSUER: httpsUrl,
   MANA_CLERK_CLIENT_ID: nonEmpty,
   MANA_ONBOARDING_ENABLED: flag,
@@ -71,6 +77,17 @@ export const ENVIRONMENT_CATALOG: Readonly<Record<string, Validator>> = Object.f
   // Exact group names, comma-separated: members are required, admins optional.
   MANA_OIDC_MEMBER_GROUPS: groupList,
   MANA_OIDC_ADMIN_GROUPS: groupList,
+  // A file that holds the secret of a confidential client; a public client needs none.
+  MANA_OIDC_CLIENT_SECRET_FILE: absolutePath,
+  // More scopes than `openid`, when the provider needs one for the groups or the SCIM claim.
+  MANA_OIDC_SCOPES: (value) => (value.split(/[\s,]+/u).every((entry) => /^[\x21\x23-\x5B\x5D-\x7E]*$/u.test(entry)) ? null : 'must list scope names'),
+  // The SHA-256 digest of the SCIM deprovisioning token (#1162), never the token.
+  // The token is random and at least 32 bytes long (docs/OPERATIONS.md).
+  MANA_SCIM_TOKEN_SHA256: (value) => (/^[0-9a-f]{64}$/u.test(value) ? null : 'must be 64 lowercase hex characters'),
+  // The immutable ID-token claim that the provider sends as the SCIM userName:
+  // Entra `oid`, Okta `sub`. A claim that changes on a rename is refused.
+  MANA_SCIM_USERNAME_CLAIM: (value) => (['preferred_username', 'email', 'upn', 'unique_name', 'name'].includes(value.trim().toLowerCase())
+    ? 'must be an immutable claim, such as oid or sub' : nonEmpty(value)),
   // The Svix signing secret of the Clerk Billing webhook (Move 91).
   MANA_CLERK_WEBHOOK_SECRET: (value) => (/^whsec_[A-Za-z0-9+/=_-]{16,}$/u.test(value) ? null : 'must be a whsec_ signing secret'),
   MANA_CLERK_MEMBERSHIP_WEBHOOK_SECRET: (value) => (/^whsec_[A-Za-z0-9+/=_-]{16,}$/u.test(value) ? null : 'must be a whsec_ signing secret'),
@@ -213,13 +230,22 @@ export function environmentIssues(environment: Readonly<Record<string, string | 
   }
   // One sign-in provider for each process: all OIDC keys or none, never with Clerk.
   const oidcKeys = ['MANA_OIDC_ISSUER', 'MANA_OIDC_AUDIENCE', 'MANA_OIDC_GROUPS_CLAIM', 'MANA_OIDC_MEMBER_GROUPS'];
-  if ([...oidcKeys, 'MANA_OIDC_ADMIN_GROUPS'].some(isSet)) {
+  if ([...oidcKeys, 'MANA_OIDC_ADMIN_GROUPS', 'MANA_OIDC_SCOPES', 'MANA_OIDC_CLIENT_SECRET_FILE'].some(isSet)) {
     for (const key of oidcKeys.filter((name) => !isSet(name))) {
       issues.push({ key, reason: 'invalid', detail: 'must be set with the other MANA_OIDC_* keys' });
     }
     for (const key of ['MANA_CLERK_ISSUER', 'MANA_CLERK_CLIENT_ID'].filter(isSet)) {
       issues.push({ key, reason: 'invalid', detail: 'must not be set with the MANA_OIDC_* keys' });
     }
+  }
+  // SCIM deprovisions an OIDC subject; Clerk removes a person through its webhook.
+  if (isSet('MANA_SCIM_TOKEN_SHA256') && !oidcKeys.every(isSet)) {
+    issues.push({ key: 'MANA_SCIM_TOKEN_SHA256', reason: 'invalid', detail: 'must be set only with the MANA_OIDC_* keys' });
+  }
+  // A SCIM id names a person only through the claim that the sign-in records.
+  if (isSet('MANA_SCIM_TOKEN_SHA256') !== isSet('MANA_SCIM_USERNAME_CLAIM')) {
+    const key = isSet('MANA_SCIM_TOKEN_SHA256') ? 'MANA_SCIM_USERNAME_CLAIM' : 'MANA_SCIM_TOKEN_SHA256';
+    issues.push({ key, reason: 'invalid', detail: 'must be set with the other MANA_SCIM_* key' });
   }
   return issues.sort((a, b) => a.key.localeCompare(b.key));
 }

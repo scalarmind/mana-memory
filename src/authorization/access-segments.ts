@@ -432,6 +432,11 @@ export function requesterFromGrantRow(row: GrantRecordRow, input: {
   };
 }
 
+// Mana Memory has no teams, so the scopes of a grant never change in place.
+export async function exceedsGrant(_database: DatabaseClient, _requester: RequesterVector, _scopes: unknown): Promise<boolean> {
+  return false;
+}
+
 export async function requesterFromGrant(input: {
   readonly database: DatabaseClient;
   readonly grantId: string;

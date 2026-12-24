@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
+import { createServer } from 'node:net';
 import { test } from 'node:test';
 import { main } from '../src/cli.ts';
 import { BLOCK_BEGIN, BLOCK_END, MEMORY_BLOCK, OPERATING_RULES, connectedPrompt } from '../src/mcp/connect-prompt.ts';
-import { startLocalHttpServer } from '../src/mcp/local-http.ts';
+import { publishedPort, startLocalHttpServer } from '../src/mcp/local-http.ts';
 
 async function folder(t: { after: (fn: () => Promise<void>) => void }): Promise<string> {
   const stateDirectory = await mkdtemp(resolve(tmpdir(), 'mana-memory-onboarding-'));
@@ -71,9 +72,11 @@ test('Adding an agent prints its stdio commands with the store folder, and the p
 test('In the container, adding an agent prints the HTTP command and no path inside the image.', async (t) => {
   const stateDirectory = await folder(t);
   assert.equal((await cli(['init', '--state', stateDirectory])).status, 0);
-  const added = await cli(['agent', 'add', 'claude-code', '--state', stateDirectory], { MANA_IN_CONTAINER: '1' });
+  const added = await cli(['agent', 'add', 'claude-code', '--state', stateDirectory], { MANA_IN_CONTAINER: '1', MANA_PUBLISHED_PORT: '28765' });
   assert.equal(added.status, 0);
-  assert.match(added.text, /claude mcp add --transport http mana http:\/\/127\.0\.0\.1:8765\/mcp --header "Authorization: Bearer <token>"/u);
+  assert.match(added.text, /^ {2}export MANA_TOKEN_CLAUDE_CODE=mana_memory_\S+$/mu);
+  assert.match(added.text, /claude mcp add --scope user --transport http mana http:\/\/127\.0\.0\.1:28765\/mcp --header "Authorization: Bearer \$\{MANA_TOKEN_CLAUDE_CODE\}"/u);
+  assert.match(added.text, /codex mcp add mana --url http:\/\/127\.0\.0\.1:28765\/mcp/u);
   assert.doesNotMatch(added.text, /mcp --agent/u);
 });
 
@@ -81,4 +84,33 @@ test('The prompt command prints the paste for a connected agent.', async () => {
   const printed = await cli(['prompt']);
   assert.equal(printed.status, 0);
   assert.equal(printed.text, connectedPrompt());
+});
+
+test('A command on a store that is not there says how to make it, and a container makes its own at its first start.', async (t) => {
+  const root = await folder(t);
+  const stateDirectory = resolve(root, 'none');
+  for (const args of [['memory', 'list'], ['serve', '--port', '0'], ['agent', 'add', 'codex']]) {
+    const { status, text } = await cli([...args, '--state', stateDirectory]);
+    assert.equal(status, 1);
+    assert.equal(text, `There is no Mana Memory store at ${stateDirectory}. Run: mana init`);
+  }
+  // The port is taken, so the server stops after it made the store.
+  const taken = createServer();
+  await new Promise<void>((done) => { taken.listen(0, '127.0.0.1', done); });
+  t.after(() => new Promise<void>((done) => { taken.close(() => done()); }));
+  const port = String((taken.address() as { port: number }).port);
+  const started = await cli(['serve', '--port', port, '--state', stateDirectory], { MANA_IN_CONTAINER: '1' });
+  assert.match(started.text, /EADDRINUSE/u);
+  assert.equal((await stat(resolve(stateDirectory, 'pglite'))).isDirectory(), true);
+});
+
+test('A record with no title takes the first line of its text, and the published port must be a port.', async (t) => {
+  const stateDirectory = await folder(t);
+  await cli(['init', '--state', stateDirectory]);
+  await cli(['remember', '--key', 'note/one', '--text', 'The first line.\nMore words.', '--state', stateDirectory]);
+  await cli(['remember', '--key', 'note/two', '--text', 'x'.repeat(200), '--state', stateDirectory]);
+  const { text } = await cli(['memory', 'list', '--state', stateDirectory]);
+  assert.match(text, /^note\/one\tThe first line\.$/mu);
+  assert.match(text, /^note\/two\tx{79}…$/mu);
+  for (const value of ['0', '70000', 'x', '']) assert.equal(publishedPort({ MANA_PUBLISHED_PORT: value }), 8765);
 });

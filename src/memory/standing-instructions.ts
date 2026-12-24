@@ -220,6 +220,9 @@ export function buildStandingInstructions(input: {
   // charged to the digest reserve, not to the records, so it displaces
   // learning titles and never a config/ record.
   readonly skills?: string;
+  // The line of the public skills of Mana, after the roster. It has no reserve:
+  // it is left out when no room is free.
+  readonly library?: string;
   // The section for a chat host (chat slice C1, 2026-10-01): it follows the
   // rules and is never dropped, as they are. It is charged to the digest
   // reserve, as the roster is, so when the reserve is full it displaces
@@ -265,6 +268,8 @@ export function buildStandingInstructions(input: {
     (bytes, learning) => bytes + Buffer.byteLength(learningLine(learning), 'utf8'), 120,
   );
   const roster = input.skills ?? '';
+  const library = input.library ?? '';
+  // The library line takes only room that is free, so it displaces no record.
   const rosterBytes = Buffer.byteLength(roster, 'utf8');
   const hostBytes = Buffer.byteLength(host, 'utf8');
   const reserved = Math.min(digestWanted + rosterBytes + hostBytes, Math.floor(maximumBytes * LEARNING_DIGEST_RESERVE_FRACTION));
@@ -280,7 +285,9 @@ export function buildStandingInstructions(input: {
     text += candidate;
     included.push({ memoryKey: memory.memoryKey, artifactId: memory.artifactId });
   }
-  if (roster !== '' && Buffer.byteLength(text + roster, 'utf8') <= maximumBytes) text += roster;
+  for (const part of [roster, library]) {
+    if (part !== '' && Buffer.byteLength(text + part, 'utf8') <= maximumBytes) text += part;
+  }
   // The records the bound left out, so the agent knows what to read. The list
   // itself is bounded: a store with many omitted keys names the first few
   // and counts the rest, rather than spending the saving on the notice. It is

@@ -2256,6 +2256,27 @@ CREATE UNIQUE INDEX one_active_memory_key
 `,
 };
 
+export const tenantJudgmentFoundation: Migration = {
+  id: '076_tenant_judgment',
+  // Issue #881, Plan A slice A1. One answer check switch per tenant: 'off' or
+  // 'typesafe'. No row is off. Tenant-scoped like every knowledge table;
+  // every change of mode is one ledger event.
+  up: `
+INSERT INTO canon.event_type(type) VALUES ('tenant_judgment_set') ON CONFLICT DO NOTHING;
+CREATE TABLE canon.tenant_judgment (
+  tenant_id text PRIMARY KEY DEFAULT NULLIF(current_setting('app.tenant_id', true), '') CHECK (tenant_id <> ''),
+  mode text NOT NULL CHECK (mode IN ('off', 'typesafe')),
+  recorded_at timestamptz NOT NULL,
+  created_seq bigint NOT NULL REFERENCES canon.event(seq)
+);
+ALTER TABLE canon.tenant_judgment ENABLE ROW LEVEL SECURITY;
+ALTER TABLE canon.tenant_judgment FORCE ROW LEVEL SECURITY;
+CREATE POLICY tenant_isolation ON canon.tenant_judgment FOR ALL
+  USING (tenant_id = current_setting('app.tenant_id', true))
+  WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
+`,
+};
+
 export const memoryCreatorRecent: Migration = {
   id: '077_memory_creator_recent',
   // Issue #907, step 6. The duplicate check of a memory write reads the
@@ -2350,6 +2371,152 @@ INSERT INTO canon.event_type(type) VALUES ('model_content_sent') ON CONFLICT DO 
 `,
 };
 
+export const oauthSubjectScimId: Migration = {
+  id: '085_oauth_subject_scim_id',
+  // Issue #1162. The SCIM id of a person, the digest of the immutable claim
+  // that the company sends as the SCIM userName, recorded at each OIDC
+  // sign-in. A SCIM deprovisioning finds the binding by it. One live binding
+  // of an issuer holds one id. Each later record of an id is one event.
+  up: `
+INSERT INTO canon.event_type(type) VALUES ('oauth_subject_binding_scim_id') ON CONFLICT DO NOTHING;
+ALTER TABLE canon.oauth_subject_binding ADD COLUMN scim_id text CHECK (scim_id ~ '^scim-[0-9a-f]{32}$');
+CREATE UNIQUE INDEX oauth_subject_binding_live_scim_id ON canon.oauth_subject_binding(issuer, scim_id)
+  WHERE revoked_at IS NULL AND scim_id IS NOT NULL;
+`,
+};
+
+export const scimRemovalTime: Migration = {
+  id: '086_scim_removal_time',
+  // Issue #1162. The time of the last SCIM removal of one person, also before
+  // the person's first sign-in. A sign-in that started at or before it gives
+  // no access, so a sign-in that is under way cannot outlive the removal.
+  up: `
+CREATE TABLE canon.scim_removal (
+  issuer text NOT NULL CHECK (issuer <> ''),
+  scim_id text NOT NULL CHECK (scim_id ~ '^scim-[0-9a-f]{32}$'),
+  removed_at timestamptz NOT NULL,
+  PRIMARY KEY (issuer, scim_id)
+);
+`,
+};
+
+export const personTeamFoundation: Migration = {
+  id: '087_person_team',
+  // Owner, 2026-12-22: a person holds teams, and each agent of theirs
+  // inherits them. A row is one team of one person, with the agents that an
+  // admin left out; the current rows are the ones with no ended_seq. The
+  // migration writes no row and changes no grant: a team that a grant holds
+  // already is read from the grant (src/authorization/person-teams.ts).
+  up: `
+INSERT INTO canon.event_type(type) VALUES ('access_team_given') ON CONFLICT DO NOTHING;
+CREATE TABLE canon.person_team (
+  tenant_id text NOT NULL DEFAULT NULLIF(current_setting('app.tenant_id', true), '') CHECK (tenant_id <> ''),
+  principal_id text NOT NULL CHECK (principal_id <> ''),
+  segment_id text NOT NULL CHECK (segment_id ~ '^seg_[0-9a-f]{24}$'),
+  except_agents jsonb NOT NULL CHECK (jsonb_typeof(except_agents) = 'array'),
+  given_seq bigint NOT NULL REFERENCES canon.event(seq),
+  ended_seq bigint REFERENCES canon.event(seq),
+  PRIMARY KEY (tenant_id, principal_id, segment_id, given_seq)
+);
+CREATE UNIQUE INDEX person_team_held ON canon.person_team(tenant_id, principal_id, segment_id) WHERE ended_seq IS NULL;
+ALTER TABLE canon.person_team ENABLE ROW LEVEL SECURITY;
+ALTER TABLE canon.person_team FORCE ROW LEVEL SECURITY;
+CREATE POLICY tenant_isolation ON canon.person_team FOR ALL
+  USING (tenant_id = current_setting('app.tenant_id', true))
+  WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
+`,
+};
+
+export const embeddingLanguage: Migration = {
+  id: '088_embedding_language',
+  // The language of the embedded text. Null for a row that no run has labelled yet and for a text
+  // in neither language. No default, so the change rewrites no row. The check reads the table once
+  // under its lock: 0.2 s for 50,000 rows. The number is lower than 089, which a hosted store
+  // already holds; applyMigrations applies each missing id, so the order of arrival is free.
+  up: `
+ALTER TABLE derived.embedding_document ADD COLUMN language text CHECK (language IN ('en', 'fr'));
+`,
+};
+
+export const exportJobFoundation: Migration = {
+  id: '089_export_job',
+  // Issue #908. An admin export ran in one request, which the function cuts at
+  // 25 s and the platform at 6 MB. A row lets one call start the export and
+  // short calls read it slice by slice, on any container. The archive bytes
+  // live in the blob store; the row holds their hashes and the counts. It is
+  // operational state, not knowledge: no event records it, it expires, and an
+  // empty table is a valid state. A grant has one running export at most.
+  up: `
+CREATE TABLE derived.export_job (
+  tenant_id text NOT NULL DEFAULT NULLIF(current_setting('app.tenant_id', true), '') CHECK (tenant_id <> ''),
+  job_id text NOT NULL CHECK (job_id ~ '^exj_[0-9a-f]{32}$'),
+  principal_id text NOT NULL CHECK (principal_id <> ''),
+  grant_id text NOT NULL CHECK (grant_id <> ''),
+  state text NOT NULL CHECK (state IN ('pending', 'ready', 'failed')),
+  cursor text CHECK (cursor <> ''),
+  slice_hashes text[] NOT NULL DEFAULT '{}' CHECK (array_to_string(slice_hashes, ',') ~ '^([0-9a-f]{64}(,[0-9a-f]{64})*)?$'),
+  named_hashes text[] NOT NULL DEFAULT '{}' CHECK (array_to_string(named_hashes, ',') ~ '^([0-9a-f]{64}(,[0-9a-f]{64})*)?$'),
+  items_read integer NOT NULL DEFAULT 0 CHECK (items_read >= 0),
+  items_total integer NOT NULL CHECK (items_total >= 0),
+  omitted integer NOT NULL DEFAULT 0 CHECK (omitted >= 0),
+  lease_until timestamptz,
+  created_at timestamptz NOT NULL,
+  expires_at timestamptz NOT NULL CHECK (expires_at > created_at),
+  PRIMARY KEY (tenant_id, job_id),
+  CHECK (slice_hashes <@ named_hashes)
+);
+CREATE UNIQUE INDEX export_job_one_running ON derived.export_job(tenant_id, grant_id) WHERE state = 'pending';
+ALTER TABLE derived.export_job ENABLE ROW LEVEL SECURITY;
+ALTER TABLE derived.export_job FORCE ROW LEVEL SECURITY;
+CREATE POLICY tenant_isolation ON derived.export_job FOR ALL
+  USING (tenant_id = current_setting('app.tenant_id', true))
+  WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
+`,
+};
+
+export const oauthUnusedClientPool: Migration = {
+  id: '091_oauth_unused_client_pool',
+  // Issue #1121. An unauthenticated party creates a client row, so a client
+  // has no ledger sequence until a person first uses it, as a ceremony has
+  // none (migration 032). A NULL created_seq is the unused pool. The indexes
+  // serve the count and the oldest of the pool, and the foreign key checks of
+  // a client delete. The migration changes no row.
+  up: `
+ALTER TABLE canon.oauth_client ALTER COLUMN created_seq DROP NOT NULL;
+CREATE INDEX oauth_client_unused ON canon.oauth_client(registered_at) WHERE created_seq IS NULL;
+CREATE INDEX oauth_ceremony_client ON canon.oauth_ceremony(client_id);
+CREATE INDEX oauth_code_client ON canon.oauth_code(client_id);
+CREATE INDEX oauth_refresh_token_client ON canon.oauth_refresh_token(client_id);
+CREATE INDEX oauth_client_approval_client ON canon.oauth_client_approval(client_id);
+`,
+};
+
+export const oauthCeremonyBound: Migration = {
+  id: '092_oauth_ceremony_bound',
+  // The rest of issue #1121. A sign-in start needs no credential and writes
+  // one row, so each start removes a small batch of old ones. The indexes
+  // serve the expired rows, and the count and the oldest of the pending ones.
+  up: `
+CREATE INDEX oauth_ceremony_expiry ON canon.oauth_ceremony(expires_at);
+CREATE INDEX oauth_ceremony_pending ON canon.oauth_ceremony(expires_at) WHERE phase = 'pending';
+`,
+};
+
+export const paymentGrace: Migration = {
+  id: '093_payment_grace',
+  // The late payment rule (owner, 2026-12-23). `unpaid_since` is the first
+  // failed payment that no payment answered, `fact_at` the time of the newest
+  // provider event of the item, and `attempt_*` its newest payment attempt.
+  // Null in an old row: a row that is unpaid already gets no grace.
+  up: `
+ALTER TABLE canon.tenant_plan
+  ADD COLUMN unpaid_since timestamptz,
+  ADD COLUMN fact_at timestamptz,
+  ADD COLUMN attempt_status text CHECK (attempt_status IN ('paid', 'failed')),
+  ADD COLUMN attempt_at timestamptz;
+`,
+};
+
 export const CANONICAL_MIGRATIONS: readonly Migration[] = [
   canonicalFoundation,
   derivedSearch,
@@ -2426,6 +2593,7 @@ export const CANONICAL_MIGRATIONS: readonly Migration[] = [
   oauthCodeFamily,
   oauthCodeReplayed,
   tenantMemoryKey,
+  tenantJudgmentFoundation,
   memoryCreatorRecent,
   oauthRefreshSuccessor,
   oauthRefreshReacceptEvents,
@@ -2433,4 +2601,12 @@ export const CANONICAL_MIGRATIONS: readonly Migration[] = [
   skillPartOpenPaths,
   eventLookupIndexes,
   modelContentSent,
+  oauthSubjectScimId,
+  scimRemovalTime,
+  personTeamFoundation,
+  embeddingLanguage,
+  exportJobFoundation,
+  oauthUnusedClientPool,
+  oauthCeremonyBound,
+  paymentGrace,
 ];

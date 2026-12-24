@@ -637,9 +637,12 @@ export async function restoreArtifact(input: {
       actorAgent: null,
       policyEpoch: 1n,
     });
+    // A restore never clears a quarantine: only the release does. It does not
+    // refuse either, because the release needs a restored artifact.
     await transaction.query(
       `UPDATE canon.artifact
-       SET deleted_seq = NULL, lifecycle_state = 'PUBLISHED'
+       SET deleted_seq = NULL,
+           lifecycle_state = CASE WHEN security_status = 'QUARANTINED' THEN 'QUARANTINED' ELSE 'PUBLISHED' END
        WHERE artifact_id = $1`,
       [input.artifactId],
     );
@@ -840,7 +843,11 @@ export async function quarantineClosureArtifactIds(
   ])].sort();
 }
 
-/** Marks the artifacts quarantined under the sequence of the event that names them. */
+/**
+ * Marks the artifacts quarantined under the sequence of the event that names
+ * them. A deleted one is marked too and stays deleted, so its restore brings
+ * it back in quarantine (issue #497).
+ */
 export async function markArtifactsQuarantined(
   transaction: DatabaseTransaction,
   artifactIds: readonly string[],
@@ -849,8 +856,9 @@ export async function markArtifactsQuarantined(
   for (const artifactId of artifactIds) {
     await transaction.query(
       `UPDATE canon.artifact
-       SET lifecycle_state = 'QUARANTINED', security_status = 'QUARANTINED'
-       WHERE artifact_id = $1 AND deleted_seq IS NULL AND created_seq <= $2`,
+       SET lifecycle_state = CASE WHEN deleted_seq IS NULL THEN 'QUARANTINED' ELSE lifecycle_state END,
+           security_status = 'QUARANTINED'
+       WHERE artifact_id = $1 AND created_seq <= $2`,
       [artifactId, eventSequence],
     );
   }
@@ -866,6 +874,9 @@ export async function quarantineArtifactClosure(input: {
 }): Promise<readonly string[]> {
   if (input.reason.trim() === '') throw new Error('The quarantine reason must not be empty.');
   return input.database.transaction(async (transaction) => {
+    // The lock comes before the closure read, so a capture that is under way
+    // cannot add a descendant that the event does not name.
+    await lockTenantLedger(transaction);
     const root = await transaction.query<{ artifact_id: string }>(
       'SELECT artifact_id FROM canon.artifact WHERE artifact_id = $1 AND deleted_seq IS NULL',
       [input.artifactId],

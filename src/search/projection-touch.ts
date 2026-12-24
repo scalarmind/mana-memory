@@ -48,12 +48,13 @@ export const PROJECTION_CLASSES: Readonly<Record<ProjectionClass, readonly strin
     'oauth_client_registered', 'oauth_code_issued', 'oauth_refresh_issued', 'oauth_refresh_rotated',
     'oauth_refresh_reaccepted', 'oauth_refresh_reaccept_undone',
     'oauth_refresh_reuse_revoked', 'oauth_refresh_revoked', 'oauth_subject_binding_created',
-    'oauth_subject_binding_revoked', 'oauth_subject_binding_rebound', 'oauth_subject_binding_role_event', 'oauth_client_approved',
+    'oauth_subject_binding_revoked', 'oauth_subject_binding_rebound', 'oauth_subject_binding_role_event', 'oauth_subject_binding_scim_id',
+    'oauth_client_approved',
     'oauth_client_approval_revoked', 'oauth_client_pruned',
     'terms_accepted', 'tenant_plan_set', 'graph_visited', 'graph_topics_set',
     'evidence_feedback_recorded', 'retrieval_feedback_recorded', 'interest_reviewed',
     'source_verified', 'vault_synchronized', 'session_started', 'session_committed',
-    'access_segment_created', 'access_granted', 'access_revoked', 'access_narrowed',
+    'access_segment_created', 'access_granted', 'access_revoked', 'access_narrowed', 'access_team_given',
     'policy_epoch_advanced', 'source_connected', 'native_policy_changed', 'resource_missing',
     // The two meter events of the links (migration 064) change no projected
     // row, so a Library view that records one never makes the next update
@@ -67,6 +68,8 @@ export const PROJECTION_CLASSES: Readonly<Record<ProjectionClass, readonly strin
     'memory_review_kept',
     // A closed tenant (migration 072) changes no projected row.
     'tenant_closed',
+    // The answer check mode (migration 076) changes no projected row.
+    'tenant_judgment_set',
   ],
   state: ['memory_dismissed', 'memory_superseded', 'inferred_memory_reviewed'],
   // payload.artifact_id names the artifact.

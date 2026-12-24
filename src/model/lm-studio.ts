@@ -1,5 +1,5 @@
 import { noteModelRequest, noteModelResponse } from './model-use.ts';
-import { ModelUnreachableError, type JsonSchema, type LocalModelProvider, type ModelUsage, modelUsage } from './provider.ts';
+import { ModelUnreachableError, type JsonSchema, type LocalModelProvider, type ModelUsage, modelUsage, requestSignal } from './provider.ts';
 
 export const LM_STUDIO_DEFAULT_URL = 'http://127.0.0.1:1234';
 export const LM_STUDIO_ENVIRONMENT = {
@@ -62,7 +62,7 @@ export class LmStudioClient implements LocalModelProvider {
   }
 
   async structuredChat(input: {
-    readonly system: string; readonly prompt: string; readonly schema: JsonSchema;
+    readonly system: string; readonly prompt: string; readonly schema: JsonSchema; readonly signal?: AbortSignal;
   }): Promise<{ readonly model: string; readonly value: unknown; readonly usage?: ModelUsage }> {
     let response: Response;
     try {
@@ -84,7 +84,7 @@ export class LmStudioClient implements LocalModelProvider {
           max_tokens: 4096,
           stream: false,
         }),
-        signal: AbortSignal.timeout(120_000),
+        signal: requestSignal(120_000, input.signal),
       });
     } catch {
       throw new ModelUnreachableError('LM Studio');

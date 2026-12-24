@@ -464,6 +464,8 @@ const eventCatalog: ReadonlySet<string> = new Set([
   'source_revoked', 'index_rebuilt', 'rollback_activated', 'profile_created',
   'resource_quarantined', 'security_checks_recorded', 'resource_restored',
   'artifact_published', 'access_revoked', 'access_narrowed', POLICY_EPOCH_EVENT,
+  // Owner, 2026-12-22 (migration 087): a person, or one agent, got a team.
+  'access_team_given',
   'resource_missing', 'collection_created', 'collection_membership_added',
   'collection_membership_removed', 'interest_reviewed', 'access_segment_created',
   'artifact_access_segments_changed', 'memory_recorded', 'memory_superseded',
@@ -519,9 +521,14 @@ const eventCatalog: ReadonlySet<string> = new Set([
   // Issue #585 (migration 072): the organization of a tenant was deleted in
   // the sign-in provider, and the tenant is closed.
   'tenant_closed',
+  // Issue #881 (migration 076): an admin changed the answer check mode of
+  // the tenant.
+  'tenant_judgment_set',
   // Company edition step 2 (migration 084): one send of content to the
   // operator's remote model gateway. Its payload names no content.
   'model_content_sent',
+  // Issue #1162 (migration 085): a sign-in recorded the SCIM id of a binding.
+  'oauth_subject_binding_scim_id',
 ]);
 
 function isCount(value: unknown): boolean {

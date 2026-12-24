@@ -5,6 +5,7 @@ import type { BlobStore } from '../storage/blob-store.ts';
 import { captureArtifacts } from '../ingestion/capture.ts';
 import { sha256Hex } from './artifact-identity.ts';
 import { normalizeDocument } from './document.ts';
+import { isPublicSkillKey, PUBLIC_SKILL_KEY_RESERVED } from './public-skills.ts';
 import { planSkillParts, skillManifestDigest, type PlannedSkillPart, type SkillPartClass, type SkillPartFile } from './skill-bundle.ts';
 
 export const SKILL_CONTENT_KIND = 'skill';
@@ -71,6 +72,9 @@ function skillKey(value: string): string {
   if (!/^[a-z0-9][a-z0-9/-]{0,159}$/u.test(normalized)) {
     throw new Error('The skill key is not valid.');
   }
+  // Each write reads the current version by key first, so this refuses a
+  // write before anything is stored.
+  if (isPublicSkillKey(normalized)) throw new Error(PUBLIC_SKILL_KEY_RESERVED);
   return normalized;
 }
 

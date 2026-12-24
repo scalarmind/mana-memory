@@ -1,10 +1,13 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { randomUUID } from 'node:crypto';
-import { link, open, readFile, rename, stat, unlink } from 'node:fs/promises';
-import { resolve } from 'node:path';
+import { createHash, randomUUID } from 'node:crypto';
+import { link, open, readFile, stat, unlink, type FileHandle } from 'node:fs/promises';
+import { dirname, resolve } from 'node:path';
+import { setTimeout as wait } from 'node:timers/promises';
 import { CANONICAL_MIGRATIONS, type Migration } from './migrations.ts';
 import { rebuildContextProjection } from '../context/projection.ts';
 import { storeOpenElsewhereMessage } from './store-lock-message.ts';
+import { createHeldFile, listenForLock, livenessPath, probeHeldFile, probeLiveness, type Liveness } from './lock-liveness.ts';
+import { currentBoot, flockToken, fromAnotherBoot, lockToken, parseLockToken } from './state-lock-token.ts';
 
 export type QueryResult<T> = { readonly rows: T[] };
 
@@ -303,32 +306,49 @@ export async function repairContextProjection(database: DatabaseHandle): Promise
   }
 }
 
-type StateLock = { readonly path: string; readonly token: string };
+type StateLock = { readonly path: string; readonly token: string; readonly live: Liveness | null };
 
 // A lock file with no readable token is held, not stale: a holder that has
 // just linked it has not finished, or it crashed. Only age ends such a lock.
 const STALE_LOCK_MS = 10_000;
+// How often and how long a start waits for another one that removes a free
+// lock, or for a folder cache that still lists a lock that is gone.
+const CLAIM_ATTEMPTS = 50;
+const CLAIM_WAIT_MS = 20;
 
 function errorCode(error: unknown): string | undefined {
   return error instanceof Error && 'code' in error && typeof error.code === 'string' ? error.code : undefined;
 }
 
 // The token goes to a unique temporary file first and link() makes the lock
-// appear with the token in one step, so no reader sees an empty lock.
+// appear with the token in one step, so no reader sees an empty lock. On a Mac
+// the file is held before it gets its name; the handle that holds it is kept.
 async function linkStateLock(lockPath: string, token: string): Promise<void> {
   const temporary = `${lockPath}.${randomUUID()}.tmp`;
+  const held = parseLockToken(token)?.flock === true;
+  let handle: FileHandle | null = null;
   try {
-    const handle = await open(temporary, 'wx', 0o600);
-    try {
-      await handle.writeFile(token, 'utf8');
-      await handle.sync();
-    } finally {
-      await handle.close();
-    }
+    handle = held ? await createHeldFile(temporary) : await open(temporary, 'wx', 0o600);
+    if (handle === null) throw new Error('The Mana state directory lock cannot be held.');
+    await handle.writeFile(token, 'utf8');
+    await handle.sync();
     await link(temporary, lockPath);
+    heldTokens.set(token, held ? handle : null);
   } finally {
+    if (!heldTokens.has(token) || !held) await handle?.close();
     await unlink(temporary).catch(() => undefined);
   }
+}
+
+// True when this Mac and this volume keep a kernel lock on a file.
+async function canHoldFile(lockPath: string): Promise<boolean> {
+  const probe = `${lockPath}.${randomUUID()}.tmp`;
+  const handle = await createHeldFile(probe);
+  if (handle === null) return false;
+  const held = await probeHeldFile(probe) === 'alive';
+  await handle.close();
+  await unlink(probe).catch(() => undefined);
+  return held;
 }
 
 // The store is open in another process, which holds its lock. Every entry
@@ -337,62 +357,129 @@ export class StoreOpenElsewhere extends Error {
   override readonly name = 'StoreOpenElsewhere';
   readonly code = 'STORE_OPEN_ELSEWHERE';
   readonly pid: number | null;
-  constructor(pid: number | null) {
-    super(storeOpenElsewhereMessage(pid));
+  // `leftLock` is a lock whose holder cannot be proven to run: only a pid
+  // speaks for it, and another program or another container can have that pid.
+  // `closing` is a lock whose name is taken while its file reads as absent.
+  constructor(pid: number | null, leftLock?: string, closing = false) {
+    super(`${storeOpenElsewhereMessage(pid)}${leftLock === undefined ? closing ? ' It may have just closed: try again in a moment.' : ''
+      : ` If nothing else uses this store, a stopped process left its lock: delete ${leftLock}.`}`);
     this.pid = pid;
   }
 }
 
-// The holder of a lock: undefined when the lock is free, else its pid, or
-// null when the lock names none.
-async function stateLockHolder(lockPath: string): Promise<{ readonly pid: number | null } | undefined> {
-  let held: string;
-  try {
-    held = await readFile(lockPath, 'utf8');
-  } catch (error) {
-    // Only an absent lock is free; an unreadable lock has an owner we cannot verify.
-    return errorCode(error) === 'ENOENT' ? undefined : { pid: null };
-  }
-  const pid = /^([1-9]\d*):/u.exec(held)?.[1];
-  if (pid === undefined) {
+// The locks that this process holds now: their pid is its own. On a Mac the
+// open handle is the hold, so it stays referenced here until the release.
+const heldTokens = new Map<string, FileHandle | null>();
+
+type LockHolder = { readonly pid: number | null; readonly leftLock?: string };
+
+// The holder of a lock: null when the lock is free, else its pid, or a null
+// pid when the lock names none. A lock of an earlier boot is free, and so is
+// a lock of this boot whose holder no longer listens on its socket, or a lock
+// of this Mac that no process holds in the kernel.
+async function stateLockHolder(lockPath: string, held: string, boot: string | null): Promise<LockHolder | null> {
+  const token = parseLockToken(held);
+  if (token === undefined) {
     const info = await stat(lockPath).catch(() => undefined);
-    return info !== undefined && Date.now() - info.mtimeMs < STALE_LOCK_MS ? { pid: null } : undefined;
+    return info !== undefined && Date.now() - info.mtimeMs < STALE_LOCK_MS ? { pid: null } : null;
+  }
+  // A Mac and a container that share the folder: neither can ask the kernel of
+  // the other, and a pid of the other names nothing here. The lock stays held.
+  if (token.flock === true) {
+    const state = await probeHeldFile(lockPath);
+    if (state === 'gone') return null;
+    return state === 'alive' ? { pid: token.pid } : { pid: token.pid, leftLock: lockPath };
+  }
+  // One side states a boot id and the other does not: also an earlier release on a Mac.
+  if ((token.boot === null) !== (boot === null)) return { pid: token.pid, leftLock: lockPath };
+  if (token.boot !== null && fromAnotherBoot(token.boot, boot)) return null;
+  if (token.live !== undefined && token.boot === boot) {
+    const live = await probeLiveness(lockPath, token.live);
+    if (live !== 'unknown') return live === 'gone' ? null : { pid: token.pid };
   }
   try {
-    process.kill(Number(pid), 0);
-    return { pid: Number(pid) };
+    process.kill(token.pid, 0);
   } catch (error) {
     // ESRCH proves the owner is gone; EPERM and any other code leave it alive or unknown.
-    return errorCode(error) === 'ESRCH' ? undefined : { pid: Number(pid) };
+    if (errorCode(error) === 'ESRCH') return null;
   }
+  // Some process has the pid. It can be the holder, also in another container
+  // when the pid is this process, so the lock stays held.
+  return heldTokens.has(held) ? { pid: token.pid } : { pid: token.pid, leftLock: lockPath };
+}
+
+// Takes a lock that was read as free out of the way, or returns the claim of
+// the process that does so now. The claim has one name for one token, and only
+// its owner removes that lock, so a slow process never removes the lock that a
+// faster one has just taken. A process killed at this step leaves its claim:
+// the store then stays closed, and the refusal names the file.
+async function removeFreeLock(lockPath: string, held: string): Promise<string | null> {
+  const claim = `${lockPath}.stale.${createHash('sha256').update(held).digest('hex').slice(0, 16)}`;
+  try {
+    await link(lockPath, claim);
+  } catch (error) {
+    if (errorCode(error) === 'ENOENT') return null;
+    if (errorCode(error) === 'EEXIST') return claim;
+    throw error;
+  }
+  try {
+    if (await readFile(claim, 'utf8').catch(() => null) === held) {
+      await unlink(lockPath);
+      const live = parseLockToken(held)?.live;
+      if (live !== undefined) await unlink(livenessPath(lockPath, live)).catch(() => undefined);
+    }
+  } finally {
+    await unlink(claim);
+  }
+  return null;
 }
 
 async function acquireStateLock(path: string): Promise<StateLock> {
   const lockPath = `${path}.mana.lock`;
-  const token = `${process.pid}:${randomUUID()}`;
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    try {
-      await linkStateLock(lockPath, token);
-      return { path: lockPath, token };
-    } catch (error) {
-      if (errorCode(error) !== 'EEXIST') throw error;
-      const holder = await stateLockHolder(lockPath);
-      if (holder !== undefined) throw new StoreOpenElsewhere(holder.pid);
-      const stalePath = `${lockPath}.stale.${randomUUID()}`;
+  const boot = await currentBoot();
+  const live = boot === null ? null : await listenForLock(lockPath);
+  const token = boot === null && await canHoldFile(lockPath)
+    ? flockToken(process.pid, randomUUID())
+    : lockToken(process.pid, boot, randomUUID(), live?.name ?? null);
+  try {
+    let claim: string | null = null;
+    for (let attempt = 0; attempt < CLAIM_ATTEMPTS; attempt += 1) {
       try {
-        await rename(lockPath, stalePath);
-        await unlink(stalePath);
-      } catch (renameError) {
-        if (errorCode(renameError) !== 'ENOENT') throw renameError;
+        await linkStateLock(lockPath, token);
+        return { path: lockPath, token, live };
+      } catch (error) {
+        if (['EACCES', 'EROFS'].includes(errorCode(error) ?? '')) throw new Error(`This user cannot write in the store folder ${dirname(lockPath)}. Give it write access.`, { cause: error });
+        if (errorCode(error) !== 'EEXIST') throw error;
       }
+      let held: string;
+      try {
+        held = await readFile(lockPath, 'utf8');
+      } catch (error) {
+        // Only an absent lock is free; an unreadable lock has an owner we cannot verify.
+        if (errorCode(error) !== 'ENOENT') throw new StoreOpenElsewhere(null);
+        claim = null;
+        await wait(CLAIM_WAIT_MS);
+        continue;
+      }
+      const holder = await stateLockHolder(lockPath, held, boot);
+      if (holder !== null) throw new StoreOpenElsewhere(holder.pid, holder.leftLock);
+      claim = await removeFreeLock(lockPath, held);
+      if (claim !== null) await wait(CLAIM_WAIT_MS);
     }
+    throw new StoreOpenElsewhere(null, claim ?? undefined, claim === null);
+  } catch (error) {
+    await live?.close();
+    throw error;
   }
-  throw new Error('The Mana state directory lock is not available.');
 }
 
 async function releaseStateLock(lock: StateLock): Promise<void> {
   const held = await readFile(lock.path, 'utf8').catch(() => '');
   if (held === lock.token) await unlink(lock.path).catch(() => undefined);
+  const handle = heldTokens.get(lock.token);
+  heldTokens.delete(lock.token);
+  await handle?.close();
+  await lock.live?.close();
 }
 
 // PGlite opens each transaction with a bare BEGIN and takes no options, so

@@ -33,6 +33,18 @@ export type LocalModelOptions = {
   readonly fetchImpl?: typeof fetch | undefined;
 };
 
+// The model options among the input of one operation, all of them: a call
+// that hands on a part of them gives a provider without its address. A key
+// that is not set stays absent.
+const MODEL_OPTION_KEYS = [
+  'modelProvider', 'ollamaUrl', 'lmStudioUrl', 'bedrockRegion', 'remoteUrl', 'remoteAllowedHosts', 'remoteTokenFile',
+  'chatModel', 'embedModel', 'fetchImpl',
+] as const satisfies readonly (keyof LocalModelOptions)[];
+
+export function modelOptionsOf(input: LocalModelOptions): LocalModelOptions {
+  return Object.fromEntries(MODEL_OPTION_KEYS.filter((key) => input[key] !== undefined).map((key) => [key, input[key]]));
+}
+
 export function localModelOptionsFromEnvironment(environment: NodeJS.ProcessEnv): LocalModelOptions {
   const modelProvider = localModelProviderName(environment[LOCAL_MODEL_ENVIRONMENT.provider]);
   if (modelProvider === 'lmstudio') return {

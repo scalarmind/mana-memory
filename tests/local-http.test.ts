@@ -6,14 +6,17 @@ import { resolve } from 'node:path';
 import { test } from 'node:test';
 import { rememberInteractionMana, revokeLocalAgentMana, searchMana } from '../src/application.ts';
 import { main } from '../src/cli.ts';
-import { startLocalHttpServer } from '../src/mcp/local-http.ts';
+import { carriesInstructions, startLocalHttpServer } from '../src/mcp/local-http.ts';
 
-type Rpc = { readonly result?: { readonly isError?: boolean; readonly content?: readonly { readonly text?: string }[];
+type Rpc = { readonly result?: { readonly isError?: boolean; readonly instructions?: string; readonly content?: readonly { readonly text?: string }[];
   readonly tools?: readonly { readonly name: string }[] }; readonly error?: unknown };
 
 // The server holds the store, as one process at a time does (PGlite). A seed
 // writes before the server starts; stop() frees the store for the CLI.
-async function store(t: { after: (fn: () => Promise<void>) => void }, seed?: (stateDirectory: string) => Promise<void>) {
+async function store(
+  t: { after: (fn: () => Promise<void>) => void }, seed?: (stateDirectory: string) => Promise<void>,
+  options: Pick<Parameters<typeof startLocalHttpServer>[0], 'instructionsBuild'> = {},
+) {
   const stateDirectory = await mkdtemp(resolve(tmpdir(), 'mana-memory-http-'));
   t.after(() => rm(stateDirectory, { recursive: true, force: true }));
   const lines: string[] = [];
@@ -24,7 +27,7 @@ async function store(t: { after: (fn: () => Promise<void>) => void }, seed?: (st
   const token = /Token \(shown once\): (mana_memory_[A-Za-z0-9_-]+)/u.exec(lines.join('\n'))?.[1];
   assert.ok(token);
   if (seed !== undefined) await seed(stateDirectory);
-  let server: Awaited<ReturnType<typeof startLocalHttpServer>> | undefined = await startLocalHttpServer({ stateDirectory, port: 0 });
+  let server: Awaited<ReturnType<typeof startLocalHttpServer>> | undefined = await startLocalHttpServer({ stateDirectory, port: 0, ...options });
   const port = server.port;
   const stop = async () => { await server?.close(); server = undefined; };
   const start = async () => { server = await startLocalHttpServer({ stateDirectory, port }); };
@@ -70,6 +73,33 @@ test('An agent with its token stores a record over HTTP and finds it.', async (t
   assert.match(found?.content?.[0]?.text ?? '', /Publish the Mana Memory port/u);
 });
 
+test('Only an initialize and a server/discover build the standing instructions, and both carry them.', async (t) => {
+  let builds = 0;
+  const { call, tool } = await store(t, undefined, {
+    instructionsBuild: async () => { builds += 1; return 'The standing text.'; },
+  });
+  assert.equal((await call('tools/list', {})).status, 200);
+  assert.notEqual((await tool('mana_search', { query: 'initialize server/discover' }))?.isError, true);
+  assert.equal(builds, 0);
+  const clientInfo = { name: 'test', version: '1.0.0' };
+  const opened = await call('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo });
+  assert.equal(opened.body?.result?.instructions, 'The standing text.');
+  assert.equal(builds, 1);
+  const discovered = await call('server/discover', { _meta: {
+    'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+    'io.modelcontextprotocol/clientInfo': clientInfo, 'io.modelcontextprotocol/clientCapabilities': {},
+  } }, { 'mcp-method': 'server/discover', 'mcp-protocol-version': '2026-07-28' });
+  assert.equal(discovered.body?.result?.instructions, 'The standing text.', JSON.stringify(discovered));
+  assert.equal(builds, 2);
+});
+
+test('The method of the message decides, not a text in it.', () => {
+  assert.equal(carriesInstructions('[{"method":"initialize"}]'), true);
+  for (const body of ['', 'null', '[null]', '"initialize"', '{"method":"tools/call","params":{"arguments":{"method":"initialize"}}}']) {
+    assert.equal(carriesInstructions(body), false, body);
+  }
+});
+
 test('A hosted-only tool answers with its typed gap.', async (t) => {
   const { tool } = await store(t);
   const answered = await tool('mana_answer', { query: 'what is stored' });
@@ -97,6 +127,15 @@ test('A request without a valid token, or with a foreign Host header, is refused
   assert.equal(await run('agent', 'remove', 'claude-code'), 0);
   await start();
   assert.equal((await call('tools/list', {})).status, 401);
+});
+
+test('A valid token with the Origin of a browser page is refused, and a request with no Origin is served.', async (t) => {
+  const { call, port } = await store(t);
+  assert.equal((await call('tools/list', {})).status, 200);
+  for (const origin of ['https://attacker.example', 'http://localhost:3000', `https://127.0.0.1:${port}`, 'null', '']) {
+    assert.equal((await call('tools/list', {}, { origin })).status, 403, origin);
+  }
+  assert.equal((await call('tools/list', {}, { origin: `http://127.0.0.1:${port}` })).status, 200);
 });
 
 test('A named segment audience is refused in Mana Memory.', async (t) => {

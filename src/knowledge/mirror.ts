@@ -6,13 +6,19 @@
 // change produces no diff, and no file carries a generation time.
 
 export type MirrorMemory = {
-  readonly memoryKey: string;
+  // Null for a memory with no key: the caller then names its path.
+  readonly memoryKey: string | null;
+  readonly path?: string;
   readonly artifactId: string;
   readonly title: string;
   readonly text: string;
   readonly memoryType: string;
   readonly creatorPrincipal: string;
   readonly observedAt: string;
+  // The place of this version in its chain, and when the first one was made.
+  readonly version?: number;
+  readonly createdAt?: string;
+  readonly validUntil?: string | null;
   readonly classification: string;
   readonly assignedSegments: readonly string[];
   readonly sourceArtifactId: string;
@@ -56,19 +62,22 @@ function frontMatter(fields: readonly (readonly [string, string | number | reado
 }
 
 function memoryFile(memory: MirrorMemory): MirrorFile | null {
-  const path = mirrorPath('', memory.memoryKey);
+  const path = memory.path ?? (memory.memoryKey === null ? null : mirrorPath('', memory.memoryKey));
   if (path === null) return null;
   const audience = memory.assignedSegments.length === 0 ? ['implicit'] : memory.assignedSegments;
   return {
     path,
     content: frontMatter([
-      ['key', memory.memoryKey],
+      ...(memory.memoryKey === null ? [] : [['key', memory.memoryKey] as const]),
       ['kind', 'memory'],
       ['type', memory.memoryType],
       ['revision', memory.artifactId],
+      ...(memory.version === undefined ? [] : [['version', memory.version] as const]),
       ['title', memory.title],
       ['creator', memory.creatorPrincipal],
+      ...(memory.createdAt === undefined ? [] : [['created', memory.createdAt] as const]),
       ['observed', memory.observedAt],
+      ...(memory.validUntil === undefined || memory.validUntil === null ? [] : [['valid_until', memory.validUntil] as const]),
       ['label', memory.classification],
       ['audience', audience],
       ['source', memory.sourceArtifactId],
@@ -112,23 +121,13 @@ exported.
 // Move 139: an archive says what it does not contain. A restricted memory is
 // never exported and an admin's clearance does not reach one, so a tree with
 // no word about them is a partial archive that reads as a whole one.
-function readme(omitted: number, unread: number): string {
+function readme(omitted: number): string {
   let text = README;
   if (omitted > 0) {
     text += `
 ${omitted === 1 ? 'One record is' : `${omitted} records are`} not in this tree: restricted
 knowledge is never exported, and knowledge above the exporter's clearance was
 not read. ${omitted === 1 ? 'It is' : 'They are'} still in Mana.
-`;
-  }
-  // A different absence, and it must read as one: these are records this
-  // requester may have, and one request could not carry them. Saying so is
-  // what makes the rest of the tree trustworthy (2026-09-17).
-  if (unread > 0) {
-    text += `
-${unread === 1 ? 'One further record was' : `A further ${unread} records were`} not read: this
-archive stops at the size one request carries. Take another copy for the rest,
-or export from the command line, which has no such limit.
 `;
   }
   return text;
@@ -138,16 +137,15 @@ export function renderMirror(input: {
   readonly memories: readonly MirrorMemory[];
   readonly records: readonly MirrorRecord[];
   readonly omitted?: number;
-  readonly unread?: number;
 }): readonly MirrorFile[] {
-  return assembleMirror([renderMirrorReadme(input.omitted ?? 0, input.unread ?? 0), ...renderMirrorEntries(input)]);
+  return assembleMirror([renderMirrorReadme(input.omitted ?? 0), ...renderMirrorEntries(input)]);
 }
 
 // Issue #908, step 3.3: an export in slices renders the entries of each slice
 // and the README last, when the counts are known. The pieces are the pieces
 // of renderMirror, so a sliced archive and a one-shot archive are one tree.
-export function renderMirrorReadme(omitted: number, unread: number): MirrorFile {
-  return { path: 'README.md', content: readme(omitted, unread) };
+export function renderMirrorReadme(omitted: number): MirrorFile {
+  return { path: 'README.md', content: readme(omitted) };
 }
 
 export function renderMirrorEntries(input: {
@@ -176,35 +174,66 @@ export function assembleMirror(files: readonly MirrorFile[]): readonly MirrorFil
   return [...byPath.values()].sort((left, right) => (left.path < right.path ? -1 : left.path > right.path ? 1 : 0));
 }
 
-// The manifest lists the paths one export wrote, so a later export removes
-// only those paths and never a file that a person put in the directory.
+// The manifest lists the files an export wrote, each with the hash of what it
+// wrote, so a later export changes only those files and never one that a
+// person put in the directory. A null hash comes from a version 1 manifest,
+// which held the paths alone. `pending` is what the running export writes:
+// it is there only when an export stopped before its end (#716). `store`
+// names the store that owns the folder; the export of a tenant names none.
 export const MIRROR_MANIFEST = '.mana-mirror.json';
 
-export function renderMirrorManifest(paths: readonly string[]): string {
-  return `${JSON.stringify({ version: 1, files: [...paths].sort() }, null, 2)}\n`;
+export type MirrorManifest = {
+  readonly store?: string;
+  readonly files: Readonly<Record<string, string | null>>;
+  readonly pending?: Readonly<Record<string, string>>;
+};
+
+function sorted<T>(entries: Readonly<Record<string, T>>): Readonly<Record<string, T>> {
+  return Object.fromEntries(Object.entries(entries).sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0)));
 }
 
-export function parseMirrorManifest(text: string): readonly string[] {
+export function renderMirrorManifest(manifest: MirrorManifest): string {
+  return `${JSON.stringify({
+    version: 2, ...(manifest.store === undefined ? {} : { store: manifest.store }), files: sorted(manifest.files),
+    ...(manifest.pending === undefined ? {} : { pending: sorted(manifest.pending) }),
+  }, null, 2)}\n`;
+}
+
+const HASH = /^[0-9a-f]{64}$/u;
+// The names that an export can write: Markdown, and no part that starts with
+// a dot. A manifest that a repository pulled in can name nothing else, such
+// as a file of .git.
+const MANIFEST_PATH = /^(?:[A-Za-z0-9_][A-Za-z0-9._-]*\/)*[A-Za-z0-9_][A-Za-z0-9._-]*\.md$/u;
+
+function hashes(value: unknown, unknownHash: boolean): value is Record<string, string | null> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    && Object.values(value).every((hash) => (typeof hash === 'string' && HASH.test(hash)) || (unknownHash && hash === null));
+}
+
+export function parseMirrorManifest(text: string): MirrorManifest {
   let value: unknown;
   try {
     value = JSON.parse(text);
   } catch {
     throw new Error(`The mirror manifest ${MIRROR_MANIFEST} is not valid JSON.`);
   }
-  const shape = value as { version?: unknown; files?: unknown } | null;
-  if (typeof shape !== 'object' || shape === null || shape.version !== 1 || !Array.isArray(shape.files)
-    || !shape.files.every((path) => typeof path === 'string' && path.length > 0)) {
-    throw new Error(`The mirror manifest ${MIRROR_MANIFEST} has an unknown shape.`);
-  }
-  for (const path of shape.files as string[]) {
-    if (path.startsWith('/') || /^[A-Za-z]:/u.test(path) || path.includes('\\') || path.split('/').some((part) => part === '..' || part === '.' || part === '')) {
-      throw new Error(`The mirror manifest ${MIRROR_MANIFEST} lists the path ${path}, which is not a relative path inside the directory.`);
+  const shape = value as { version?: unknown; store?: unknown; files?: unknown; pending?: unknown } | null;
+  const unknownShape = new Error(`The mirror manifest ${MIRROR_MANIFEST} has an unknown shape.`);
+  if (typeof shape !== 'object' || shape === null) throw unknownShape;
+  let manifest: MirrorManifest;
+  if (shape.version === 1 && Array.isArray(shape.files) && shape.files.every((path) => typeof path === 'string')) {
+    manifest = { files: Object.fromEntries((shape.files as string[]).map((path) => [path, null])) };
+  } else if (shape.version === 2 && hashes(shape.files, true) && (shape.pending === undefined || hashes(shape.pending, false))
+    && (shape.store === undefined || typeof shape.store === 'string')) {
+    manifest = {
+      ...(shape.store === undefined ? {} : { store: shape.store }), files: shape.files,
+      ...(shape.pending === undefined ? {} : { pending: shape.pending as Record<string, string> }),
+    };
+  } else throw unknownShape;
+  for (const path of [...Object.keys(manifest.files), ...Object.keys(manifest.pending ?? {})]) {
+    if (!MANIFEST_PATH.test(path)) {
+      throw new Error(`The mirror manifest ${MIRROR_MANIFEST} lists the path ${path}, which is not a Markdown file of an export.`);
     }
   }
-  return shape.files as string[];
-}
-
-export function staleMirrorPaths(previous: readonly string[], current: readonly string[]): readonly string[] {
-  const keep = new Set(current);
-  return previous.filter((path) => !keep.has(path));
+  return manifest;
 }

@@ -9,7 +9,7 @@ export const OLLAMA_ENVIRONMENT = {
 } as const;
 
 import { noteModelRequest, noteModelResponse } from './model-use.ts';
-import { ModelUnreachableError, type JsonSchema, type LocalModelProvider, type ModelUsage, modelUsage } from './provider.ts';
+import { ModelUnreachableError, type JsonSchema, type LocalModelProvider, type ModelUsage, modelUsage, requestSignal } from './provider.ts';
 
 function localOllamaUrl(value: string): URL {
   const url = new URL(value);
@@ -67,7 +67,7 @@ export class OllamaClient implements LocalModelProvider {
   async structuredChat(input: {
     readonly system: string;
     readonly prompt: string;
-    readonly schema: JsonSchema;
+    readonly schema: JsonSchema; readonly signal?: AbortSignal;
   }): Promise<{ readonly model: string; readonly value: unknown; readonly usage?: ModelUsage }> {
     let response: Response;
     try {
@@ -86,7 +86,7 @@ export class OllamaClient implements LocalModelProvider {
           format: input.schema,
           options: { temperature: 0, num_ctx: 32768, num_predict: 4096 },
         }),
-        signal: AbortSignal.timeout(120_000),
+        signal: requestSignal(120_000, input.signal),
       });
     } catch {
       throw new ModelUnreachableError('Ollama');

@@ -138,15 +138,29 @@ function memoryStateCondition(
   };
 }
 
-// The candidate query of one artifact ($1 is its id), or of the artifacts of
-// one list ($1 is the id array) that it returns by id only.
+// What one candidate query looks for, and what it returns of the artifacts
+// that it admits: one artifact ($1 is its id), one list ($1 is the id array)
+// by its ids or with its texts, or the keyed memories after one key ($1).
+const READ_TARGETS = {
+  one: { condition: 'd.artifact_id = $1', result: 'SELECT * FROM authorized_candidates WHERE artifact_id = $1' },
+  list: {
+    condition: 'd.artifact_id = ANY($1::text[])',
+    result: 'SELECT artifact_id, document_id FROM authorized_candidates WHERE artifact_id = ANY($1::text[])',
+  },
+  texts: { condition: 'd.artifact_id = ANY($1::text[])', result: 'SELECT artifact_id, title, body FROM authorized_candidates' },
+  memories: {
+    condition: 'memory.memory_key COLLATE "C" > $1',
+    result: 'SELECT artifact_id, memory_key FROM authorized_candidates ORDER BY memory_key COLLATE "C", artifact_id',
+  },
+} as const;
+
 function readCandidateQuery(
   requester: RequesterVector,
   action: AuthorizationAction,
   evaluatedAt: string,
   generationId: string,
   authorization: AuthorizationFacts,
-  target: 'one' | 'list',
+  target: keyof typeof READ_TARGETS,
   memoryStates: MemoryReadStates,
 ): {
   readonly sql: string;
@@ -173,19 +187,18 @@ WITH authorized_candidates AS MATERIALIZED (
   SELECT d.artifact_id, d.document_id, d.title, d.body, d.source_url,
     v.author_id, v.author_name, v.created_at, v.language, v.links,
     a.connection_id, a.source_native_id, a.blob_sha256, a.bytes, a.content_type, a.native_metadata,
-    s.source_type, s.native_user_id
+    s.source_type, s.native_user_id, memory.memory_key
   FROM derived.search_document d
   JOIN canon.artifact a ON a.artifact_id = d.artifact_id
   JOIN canon.document_version v ON v.document_id = d.document_id
   JOIN canon.policy_exposure e ON e.artifact_id = a.artifact_id
   JOIN canon.source_connection s ON s.connection_id = a.connection_id
   LEFT JOIN canon.memory_record memory ON memory.artifact_id = a.artifact_id
-  WHERE ${target === 'one' ? 'd.artifact_id = $1' : 'd.artifact_id = ANY($1::text[])'}
+  WHERE ${READ_TARGETS[target].condition}
     AND ${predicate.sql}
     AND ${memory.sql}
 )
-${target === 'one' ? 'SELECT * FROM authorized_candidates WHERE artifact_id = $1'
-    : 'SELECT artifact_id FROM authorized_candidates WHERE artifact_id = ANY($1::text[])'}`,
+${READ_TARGETS[target].result}`,
     parameters: [...predicate.parameters, memory.parameter],
     denied: false,
   };
@@ -321,6 +334,26 @@ async function historyFor(database: DatabaseClient, artifactId: string): Promise
   }));
 }
 
+// The blocks of documents that the caller has already authorized.
+async function blocksOfDocuments(
+  database: DatabaseClient, documentIds: readonly string[],
+): Promise<readonly EvidenceBlock[]> {
+  const blocks = await database.query<{
+    block_id: string; document_id: string; ordinal: number; kind: 'paragraph'; start_offset: number; end_offset: number;
+    text: string; content_sha256: string; coordinate_unit: 'utf16_code_unit'; parser_version: 'akh2-text-v1';
+  }>(
+    `SELECT block_id, document_id, ordinal, kind, start_offset, end_offset,
+      text, content_sha256, coordinate_unit, parser_version
+     FROM canon.evidence_block WHERE document_id = ANY($1::text[]) ORDER BY document_id, ordinal`,
+    [[...documentIds]],
+  );
+  return blocks.rows.map((block) => ({
+    blockId: block.block_id, documentId: block.document_id, ordinal: block.ordinal, kind: block.kind,
+    startOffset: block.start_offset, endOffset: block.end_offset, text: block.text,
+    contentSha256: block.content_sha256, coordinateUnit: block.coordinate_unit, parserVersion: block.parser_version,
+  }));
+}
+
 export async function readArtifact(input: {
   readonly database: DatabaseClient;
   readonly blobStore: BlobStore;
@@ -349,36 +382,8 @@ export async function readArtifact(input: {
 
   let evidence: ArtifactReadResult['evidence'] = null;
   if (input.level >= 4) {
-    const blocks = await input.database.query<{
-      block_id: string;
-      document_id: string;
-      ordinal: number;
-      kind: 'paragraph';
-      start_offset: number;
-      end_offset: number;
-      text: string;
-      content_sha256: string;
-      coordinate_unit: 'utf16_code_unit';
-      parser_version: 'akh2-text-v1';
-    }>(
-      `SELECT block_id, document_id, ordinal, kind, start_offset, end_offset,
-        text, content_sha256, coordinate_unit, parser_version
-       FROM canon.evidence_block WHERE document_id = $1 ORDER BY ordinal`,
-      [candidate.document_id],
-    );
     evidence = {
-      blocks: blocks.rows.map((block) => ({
-        blockId: block.block_id,
-        documentId: block.document_id,
-        ordinal: block.ordinal,
-        kind: block.kind,
-        startOffset: block.start_offset,
-        endOffset: block.end_offset,
-        text: block.text,
-        contentSha256: block.content_sha256,
-        coordinateUnit: block.coordinate_unit,
-        parserVersion: block.parser_version,
-      })),
+      blocks: await blocksOfDocuments(input.database, [candidate.document_id]),
       provenance: await provenanceFor({
         database: input.database,
         artifactId: input.artifactId,
@@ -453,29 +458,81 @@ export async function readArtifact(input: {
   };
 }
 
-// The artifacts of one list that readArtifact returns for the requester, in
-// one candidate query. An unreadable artifact is absent from the set.
-export async function readableArtifactIds(input: {
+type ReadableListInput = {
   readonly database: DatabaseClient;
   readonly artifactIds: readonly string[];
   readonly requester: RequesterVector;
   readonly evaluatedAt: string;
   // Absent: 'current'. Only a memory-module call names other states.
   readonly memoryStates?: MemoryReadStates;
-}): Promise<ReadonlySet<string>> {
-  if (input.artifactIds.length === 0) return new Set();
+};
+
+// The artifacts of one list that readArtifact returns for the requester, each
+// with its document, in one candidate query. An unreadable artifact is absent.
+async function readableDocuments(input: ReadableListInput): Promise<ReadonlyMap<string, string>> {
+  if (input.artifactIds.length === 0) return new Map();
   const generationId = await activeGenerationId(input.database);
-  if (generationId === null) return new Set();
+  if (generationId === null) return new Map();
   const prepared = readCandidateQuery(
     input.requester, 'get', input.evaluatedAt, generationId,
     await authorizationFacts(input.database, input.requester), 'list', input.memoryStates ?? 'current',
   );
-  if (prepared.denied) return new Set();
-  const result = await input.database.query<{ artifact_id: string }>(prepared.sql, [
+  if (prepared.denied) return new Map();
+  const result = await input.database.query<{ artifact_id: string; document_id: string }>(prepared.sql, [
     [...input.artifactIds],
     ...prepared.parameters,
   ]);
-  return new Set(result.rows.map((row) => row.artifact_id));
+  return new Map(result.rows.map((row) => [row.artifact_id, row.document_id]));
+}
+
+export async function readableArtifactIds(input: ReadableListInput): Promise<ReadonlySet<string>> {
+  return new Set((await readableDocuments(input)).keys());
+}
+
+type ReaderInput = Omit<ReadableListInput, 'artifactIds' | 'memoryStates'>;
+
+// The rows of one candidate query for the `get` action, or none when the
+// requester may read nothing.
+async function readableRows<Row extends object>(
+  input: ReaderInput, target: keyof typeof READ_TARGETS, sought: string | readonly string[],
+): Promise<readonly Row[]> {
+  const generationId = await activeGenerationId(input.database);
+  if (generationId === null) return [];
+  const prepared = readCandidateQuery(
+    input.requester, 'get', input.evaluatedAt, generationId,
+    await authorizationFacts(input.database, input.requester), target, 'current',
+  );
+  if (prepared.denied) return [];
+  return (await input.database.query<Row>(prepared.sql, [sought, ...prepared.parameters])).rows;
+}
+
+// The title and the body that readArtifact returns at level 3, for one list.
+// An unreadable artifact is absent from the map.
+export async function readableTexts(
+  input: ReadableListInput,
+): Promise<ReadonlyMap<string, { readonly title: string; readonly body: string }>> {
+  if (input.artifactIds.length === 0) return new Map();
+  const rows = await readableRows<{ artifact_id: string; title: string; body: string }>(input, 'texts', [...input.artifactIds]);
+  return new Map(rows.map((row) => [row.artifact_id, { title: row.title, body: row.body }]));
+}
+
+// The keyed memories after one key, in code-point order. A key is listed
+// only when the requester may read the active memory under it now, so no
+// caller learns the name or the number of the other keys.
+export async function readableMemoriesAfter(
+  input: ReaderInput & { readonly after: string },
+): Promise<readonly { readonly artifactId: string; readonly memoryKey: string }[]> {
+  const rows = await readableRows<{ artifact_id: string; memory_key: string }>(input, 'memories', input.after);
+  return rows.map((row) => ({ artifactId: row.artifact_id, memoryKey: row.memory_key }));
+}
+
+// The evidence blocks that readArtifact returns at level 4, for one list. An
+// unreadable artifact is absent from the map.
+export async function readEvidenceBlocks(input: ReadableListInput): Promise<ReadonlyMap<string, readonly EvidenceBlock[]>> {
+  const documents = await readableDocuments(input);
+  const blocks = documents.size === 0 ? [] : await blocksOfDocuments(input.database, [...documents.values()]);
+  return new Map([...documents].map(([artifactId, documentId]) => (
+    [artifactId, blocks.filter((block) => block.documentId === documentId)])));
 }
 
 export async function readArtifactFamily(input: {

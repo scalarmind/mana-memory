@@ -1,9 +1,11 @@
-import type { DatabaseHandle } from '../storage/database.ts';
+import type { DatabaseClient, DatabaseHandle } from '../storage/database.ts';
+import { privateSegmentId } from '../authorization/access-segments.ts';
+import { defaultAudienceFor } from '../authorization/audience.ts';
 import { DEFAULT_LABEL, floorLabel, readableAtWrite } from '../authorization/labels.ts';
 import type { Classification } from '../authorization/vocabulary.ts';
 import type { RequesterVector } from '../authorization/types.ts';
 import { deriveArtifactIdentity, sha256Hex } from '../knowledge/artifact-identity.ts';
-import { evidenceBlocksForDocument, normalizeDocument } from '../knowledge/document.ts';
+import { evidenceBlocksForDocument, firstLineTitle, normalizeDocument } from '../knowledge/document.ts';
 import { captureArtifacts } from '../ingestion/capture.ts';
 import { credentialCandidateCount, uncontainedHighEntropyTokenCount } from '../security/content-checks.ts';
 import { readArtifact } from '../search/read.ts';
@@ -404,6 +406,39 @@ export async function explainExplicitMemory(input: {
   };
 }
 
+// One sentence for every record that a requester cannot dismiss: absent,
+// hidden, or not theirs to close.
+export const NOT_DISMISSIBLE = 'The memory is not available for dismissal.';
+
+// Issue #1287 (owner, 2026-12-22): a person closes a memory without the
+// correct action when they wrote it and nobody else can read it. The rule
+// holds for each version of the record, so nobody closes the work of another
+// person by a correction of it. It reads the author, the audience and the
+// state in the transaction of the write, under the ledger lock that a change
+// of the audience takes too. A key of a shared family keeps the correct
+// action, also when its writer stored it private. A version whose audience is
+// not known refuses.
+async function requireOwnPrivateMemory(
+  transaction: DatabaseClient, artifactId: string, principalId: string,
+): Promise<void> {
+  const versions = (await transaction.query<{ artifact_id: string; creator_principal: string; memory_key: string | null }>(
+    `WITH RECURSIVE version AS (
+       SELECT artifact_id, creator_principal, memory_key, prior_artifact_id
+         FROM canon.memory_record WHERE artifact_id = $1 AND state = 'active'
+       UNION
+       SELECT prior.artifact_id, prior.creator_principal, prior.memory_key, prior.prior_artifact_id
+         FROM canon.memory_record prior JOIN version ON version.prior_artifact_id = prior.artifact_id
+     ) SELECT artifact_id, creator_principal, memory_key FROM version`, [artifactId],
+  )).rows;
+  if (versions.length === 0) throw new Error(NOT_DISMISSIBLE);
+  for (const version of versions) {
+    const own = version.creator_principal === principalId
+      && defaultAudienceFor(version.memory_key ?? undefined) === 'private';
+    const audience = own ? await memoryAudience(transaction, version.artifact_id) : [];
+    if (audience.length !== 1 || audience[0] !== privateSegmentId(principalId)) throw new Error(NOT_DISMISSIBLE);
+  }
+}
+
 export async function dismissExplicitMemory(input: {
   readonly database: DatabaseHandle; readonly blobStore: BlobStore;
   readonly artifactId: string; readonly reason: string; readonly requester: RequesterVector;
@@ -411,7 +446,11 @@ export async function dismissExplicitMemory(input: {
 }): Promise<{ readonly dismissed: boolean }> {
   const now = instant(input.now, 'memory dismissal time');
   const reason = reasonText(input.reason, 'memory dismissal reason');
-  if (!input.requester.allowedActions.includes('correct')
+  // Without the correct action, the add action closes the person's own
+  // private memory only (requireOwnPrivateMemory). A grant that cannot write
+  // closes nothing.
+  const correct = input.requester.allowedActions.includes('correct');
+  if ((!correct && !input.requester.allowedActions.includes('add'))
     || input.requester.identity.principalId !== input.actorPrincipal) {
     throw new Error('The requester cannot dismiss this memory.');
   }
@@ -428,13 +467,13 @@ export async function dismissExplicitMemory(input: {
   // authorization: a memory the requester cannot read cannot be dismissed,
   // and the refusal is the same sentence for an absent and a hidden record.
   if (row === undefined) {
-    throw new Error('The memory is not available for dismissal.');
+    throw new Error(NOT_DISMISSIBLE);
   }
   const source = await readArtifact({
     database: input.database, blobStore: input.blobStore, artifactId: input.artifactId,
     level: 0, requester: input.requester, evaluatedAt: now, memoryStates: MEMORY_STATES,
   });
-  if (source === null) throw new Error('The memory is not available for dismissal.');
+  if (source === null) throw new Error(NOT_DISMISSIBLE);
   const dismissed = await input.database.transaction(async (transaction) => {
     // The ledger lock comes before the row lock, in the order of every
     // writer that appends first (slice X1).
@@ -442,6 +481,7 @@ export async function dismissExplicitMemory(input: {
     const held = await transaction.query<{ state: MemoryState }>(
       'SELECT state FROM canon.memory_record WHERE artifact_id = $1 FOR UPDATE', [input.artifactId],
     );
+    if (!correct) await requireOwnPrivateMemory(transaction, input.artifactId, input.actorPrincipal);
     if (held.rows[0]?.state === 'rejected') return false;
     if (held.rows[0]?.state !== 'active') throw new Error('The memory is not active.');
     const event = await appendEvent(transaction, {
@@ -541,7 +581,18 @@ export async function keepReviewRow(input: {
 // import; else the bindings of the memory artifact. The projection's last
 // resort is a connection id, which no write can name as an audience, so that
 // case and an actor with no private segment give an empty list.
-async function memoryAudience(database: DatabaseHandle, memoryArtifactId: string): Promise<readonly string[]> {
+async function memoryAudience(database: DatabaseClient, memoryArtifactId: string): Promise<readonly string[]> {
+  const source = (await database.query<{ source_artifact_id: string }>(
+    'SELECT source_artifact_id FROM canon.memory_record WHERE artifact_id = $1', [memoryArtifactId],
+  )).rows[0];
+  return source === undefined ? [] : audienceUnderSource(database, source.source_artifact_id, memoryArtifactId);
+}
+
+// The same audience for a memory that cites this source. A memory that is not
+// written yet has no artifact, and so no bindings of its own.
+async function audienceUnderSource(
+  database: DatabaseClient, sourceArtifactId: string, memoryArtifactId: string | null,
+): Promise<readonly string[]> {
   const row = (await database.query<{
     bindings: string[] | null; actors: string[] | null; imported: string[] | null; own: string[] | null;
   }>(
@@ -557,8 +608,8 @@ async function memoryAudience(database: DatabaseHandle, memoryArtifactId: string
               WHERE source.artifact_id = memory.source_artifact_id) AS imported,
        ARRAY(SELECT binding.segment_id FROM canon.artifact_access_segment binding
               WHERE binding.artifact_id = memory.artifact_id AND binding.replaced_seq IS NULL) AS own
-       FROM canon.memory_record memory WHERE memory.artifact_id = $1`,
-    [memoryArtifactId],
+       FROM (VALUES ($1::text, $2::text)) AS memory(source_artifact_id, artifact_id)`,
+    [sourceArtifactId, memoryArtifactId],
   )).rows[0];
   if (row === undefined) return [];
   const actors = row.actors ?? [];
@@ -568,6 +619,30 @@ async function memoryAudience(database: DatabaseHandle, memoryArtifactId: string
   if (held.length > 0) return held;
   if ((row.imported ?? []).length > 0) return [...new Set(row.imported)];
   return [...new Set(row.own ?? [])];
+}
+
+// Whether each reader of a correction may also read the title of its prior: a
+// reader holds every segment of an audience, so the correction keeps each
+// segment of the prior, or it is the writer's alone.
+function readersHoldPrior(prior: readonly string[], next: readonly string[], actorPrincipal: string): boolean {
+  if (Object.values(sessionAudience([actorPrincipal])).some((segment) => next.includes(segment))) return true;
+  return prior.length > 0 && prior.every((segment) => next.includes(segment));
+}
+
+// The same question for a correction that cites a source. Two sources with no
+// audience of their own are read by the holders of their connection.
+async function sourceReadersHoldPrior(
+  database: DatabaseHandle, sourceArtifactId: string, priorArtifactId: string, actorPrincipal: string,
+): Promise<boolean> {
+  const prior = await memoryAudience(database, priorArtifactId);
+  const next = await audienceUnderSource(database, sourceArtifactId, null);
+  if (prior.length > 0 || next.length > 0) return readersHoldPrior(prior, next, actorPrincipal);
+  return (await database.query(
+    `SELECT 1 FROM canon.memory_record memory
+     JOIN canon.artifact held ON held.artifact_id = memory.source_artifact_id
+     JOIN canon.artifact source ON source.connection_id = held.connection_id
+     WHERE memory.artifact_id = $1 AND source.artifact_id = $2`, [priorArtifactId, sourceArtifactId],
+  )).rows.length > 0;
 }
 
 // The stored labels of the given artifacts. An artifact with no label row
@@ -597,6 +672,26 @@ function reasonText(value: string, field: string): string {
   const reason = safeText(value, field, 1_000);
   if (credentialCandidateCount(reason) > 0) throw new Error(`The ${field} contains a credential candidate.`);
   return reason;
+}
+
+function genericTitle(memoryType: MemoryType): string {
+  return `${memoryType.replace('_', ' ')} memory`;
+}
+
+// The title of a memory write. A correction that names none keeps the title
+// of the record it corrects (2026-12-23: it became "case memory"). A prior
+// title that is generic, or that a new reader may not see, gives way to the
+// first line of the text, as for a document without a title.
+export function memoryTitle(input: {
+  readonly named: string | undefined;
+  readonly memoryType: MemoryType;
+  readonly text: string;
+  readonly prior: { readonly title: string; readonly readersHoldPrior: boolean } | null;
+}): string {
+  if (input.named !== undefined) return safeText(input.named, 'memory title', 200);
+  if (input.prior === null) return genericTitle(input.memoryType);
+  const generic = MEMORY_TYPES.some((type) => genericTitle(type) === input.prior?.title);
+  return input.prior.readersHoldPrior && !generic ? input.prior.title : firstLineTitle(input.text);
 }
 
 function instant(value: string, field: string): string {
@@ -769,7 +864,7 @@ export async function recordExplicitMemory(input: {
   if (credentialCandidateCount(text) > 0) {
     throw new Error('The memory text contains a credential candidate.');
   }
-  const title = safeText(input.title ?? `${input.memoryType.replace('_', ' ')} memory`, 'memory title', 200);
+  if (input.title !== undefined) safeText(input.title, 'memory title', 200);
   const inference = input.inference === undefined ? null : {
     model: safeText(input.inference.model, 'memory extraction model', 200),
     promptVersion: safeText(input.inference.promptVersion, 'memory prompt version', 100),
@@ -811,8 +906,9 @@ export async function recordExplicitMemory(input: {
   if (uncontainedHighEntropyTokenCount({ claim: text, evidence: citedEvidence }) > 0) {
     throw new Error('The memory text contains an unverified high-entropy token.');
   }
+  let prior: Parameters<typeof memoryTitle>[0]['prior'] = null;
   if (priorArtifactId !== undefined) {
-    const prior = await readArtifact({
+    const held = await readArtifact({
       database: input.database,
       blobStore: input.blobStore,
       artifactId: priorArtifactId,
@@ -825,8 +921,15 @@ export async function recordExplicitMemory(input: {
     // The same refusal as any other write this requester cannot make. Naming
     // the prior would tell them a key they cannot read is occupied, while a
     // read of that key answers as though it is free (2026-09-12).
-    if (prior === null) throw new Error('The requester cannot write this memory.');
+    if (held === null) throw new Error('The requester cannot write this memory.');
+    prior = {
+      title: held.identity.title,
+      readersHoldPrior: input.title === undefined && await sourceReadersHoldPrior(
+        input.database, input.sourceArtifactId, priorArtifactId, input.actorPrincipal,
+      ),
+    };
   }
+  const title = memoryTitle({ named: input.title, memoryType: input.memoryType, text, prior });
   const quality = assessMemoryQuality({
     text, title,
     activeMemories: await recentActiveMemories(input.database, input.actorPrincipal, priorArtifactId ?? null),
@@ -1079,12 +1182,13 @@ async function requireReadableMemory(
   input: { readonly database: DatabaseHandle; readonly blobStore: BlobStore; readonly requester: RequesterVector },
   artifactId: string,
   now: string,
-): Promise<void> {
+): Promise<{ readonly title: string }> {
   const prior = await readArtifact({
     database: input.database, blobStore: input.blobStore, artifactId, level: 0,
     requester: input.requester, evaluatedAt: now, memoryStates: MEMORY_STATES,
   });
   if (prior === null) throw new Error('The requester cannot write this memory.');
+  return { title: prior.identity.title };
 }
 
 export async function recordInteractionMemory(input: {
@@ -1179,9 +1283,7 @@ export async function recordInteractionMemory(input: {
       sourceArtifactId: keyedActive.source_artifact_id,
       evidenceBlockIds: strings(keyedActive.evidence_block_ids),
       priorArtifactId: null, memoryKey,
-      quality: assessMemoryQuality({
-        text, title: safeText(input.title ?? `${input.memoryType.replace('_', ' ')} memory`, 'memory title', 200),
-      }),
+      quality: assessMemoryQuality({ text, title: keyedActive.title }),
       interactionEvidenceArtifactId: keyedActive.source_artifact_id, interactionId,
       projectionState: 'ok', outcome: 'existing',
     };
@@ -1205,7 +1307,7 @@ export async function recordInteractionMemory(input: {
      ORDER BY memory.created_seq DESC LIMIT 1`,
     [input.actorPrincipal, interactionId],
   )).rows[0];
-  const title = safeText(input.title ?? `${input.memoryType.replace('_', ' ')} memory`, 'memory title', 200);
+  const namedTitle = input.title === undefined ? undefined : safeText(input.title, 'memory title', 200);
   if (sameInteraction !== undefined && sameInteraction.body === text
     && sameInteraction.memory_type === input.memoryType
     && input.changeReason === undefined && input.priorArtifactId === undefined
@@ -1218,7 +1320,7 @@ export async function recordInteractionMemory(input: {
       sourceArtifactId: sameInteraction.source_artifact_id,
       evidenceBlockIds: strings(sameInteraction.evidence_block_ids),
       priorArtifactId: null, memoryKey: sameInteraction.memory_key,
-      quality: assessMemoryQuality({ text, title }),
+      quality: assessMemoryQuality({ text, title: namedTitle ?? genericTitle(input.memoryType) }),
       interactionEvidenceArtifactId: sameInteraction.source_artifact_id, interactionId,
       projectionState: 'ok', outcome: 'existing',
     };
@@ -1243,16 +1345,10 @@ export async function recordInteractionMemory(input: {
     ? null : reasonText(input.changeReason ?? (revisedPrior === undefined
       ? 'The stable memory key received a new statement.'
       : 'The statement under this interaction identifier was revised.'), 'memory change reason');
-  if (priorArtifactId !== undefined) {
-    if (!/^art_[0-9a-f]{64}$/u.test(priorArtifactId)) {
-      throw new Error('The prior memory artifact identifier is not valid.');
-    }
-    await requireReadableMemory(input, priorArtifactId, now);
+  if (priorArtifactId !== undefined && !/^art_[0-9a-f]{64}$/u.test(priorArtifactId)) {
+    throw new Error('The prior memory artifact identifier is not valid.');
   }
-  const quality = assessMemoryQuality({
-    text, title,
-    activeMemories: await recentActiveMemories(input.database, input.actorPrincipal, priorArtifactId ?? null),
-  });
+  const prior = priorArtifactId === undefined ? null : await requireReadableMemory(input, priorArtifactId, now);
   const collectionIds = [...new Set(input.collectionIds ?? [])].sort();
   // A correction keeps the audience of the record it corrects unless the
   // writer names one (2026-09-12). A memory takes its access scope from the
@@ -1277,6 +1373,19 @@ export async function recordInteractionMemory(input: {
     && accessSegmentIds.some((id) => !input.requester.authorizedScope.includes(id))) {
     throw new Error('The memory access scope is not available.');
   }
+  const title = memoryTitle({
+    named: namedTitle, memoryType: input.memoryType, text,
+    prior: prior === null || priorArtifactId === undefined ? null : {
+      title: prior.title,
+      readersHoldPrior: inherits || (namedTitle === undefined && readersHoldPrior(
+        await memoryAudience(input.database, priorArtifactId), accessSegmentIds, input.actorPrincipal,
+      )),
+    },
+  });
+  const quality = assessMemoryQuality({
+    text, title,
+    activeMemories: await recentActiveMemories(input.database, input.actorPrincipal, priorArtifactId ?? null),
+  });
   const memoryTenant = await sessionTenant(input.database);
   const memorySource = registerMemorySource(input.actorPrincipal, memoryTenant);
 

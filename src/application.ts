@@ -21,8 +21,8 @@ import { currentPolicyEpoch } from './authorization/evaluation.ts';
 import { assignArtifactAccessSegments, createAccessSegment, grantPrincipalAccess, privateSegmentId, privateSegmentName, requesterFromGrant, revokeLocalGrant, TENANT_SEGMENT_NAME, tenantSegmentId, type AccessGrant } from './authorization/access-segments.ts';
 import { resolveAudience, type MemoryAudience, type ResolvedAudience } from './authorization/audience.ts';
 import { createEmbeddingProvider, createGenerationProvider, type LocalModelOptions } from './model/local-provider.ts';
-import { explainArtifactAccess, readArtifact, type ArtifactAccessExplanation, type ArtifactReadResult, readArtifactFamily, readableArtifactIds, type ReadLevel } from './search/read.ts';
-import { searchKnowledge, searchSummary, type SearchResult } from './search/search.ts';
+import { explainArtifactAccess, readArtifact, type ArtifactAccessExplanation, type ArtifactReadResult, readArtifactFamily, readableArtifactIds, readEvidenceBlocks, type ReadLevel } from './search/read.ts';
+import { searchSummary, type SearchResult } from './search/search.ts';
 import { type DeltaDatabase, type ProjectionUpdate, updateProjection, writeWithProjectionDelta } from './search/projection-delta.ts';
 import { writeOperatorLine } from './mcp/log.ts';
 import { listContext, readContext, type ContextListing, type ContextReadBoundary, type ContextRepresentation, type ContextRepresentationLevel } from './context/read.ts';
@@ -43,6 +43,10 @@ import { authorizeSourceConnection, registerSourceConnection, sessionTenant, wal
 import { assertPrivateStateDirectory, initializeStateDirectory, type StatePaths } from './storage/state-directory.ts';
 import { notDeleted } from './storage/tombstone.ts';
 import { EditionGap } from './mcp/edition-gap.ts';
+import { exportNow, noteMemoryChange, type ExportStatus } from './local/export-folder.ts';
+import { localJudge } from './local/judge.ts';
+import { rankedSearch } from './local/ranked-search.ts';
+import { readExportMemories, type ExportedMemory } from './local/export-read.ts';
 import type { MeteredSurface } from './account/billing.ts';
 import type { StandingUsage } from './memory/standing-instructions.ts';
 
@@ -70,6 +74,17 @@ async function labelledBlocks<T extends { readonly artifactId: string }>(
 // Move 166: one place where a judgment orders a served result list. The
 // caller passes the chain and receives the judgment; with no chain the list
 // is returned exactly as the deterministic search produced it.
+// It runs after the store is closed, so a slow judge never holds the store.
+async function orderByJudgment(
+  input: { readonly query: string; readonly judge?: JudgmentDeps | undefined; readonly onJudgment?: ((judgment: SearchJudgment) => void) | undefined },
+  results: readonly SearchResult[],
+): Promise<readonly SearchResult[]> {
+  if (input.judge === undefined || results.length === 0) return results;
+  const held = await input.judge.order(input.query, results);
+  input.onJudgment?.(held.judgment);
+  return held.results;
+}
+
 // Mana Memory serves one person. The CLI and every agent grant name the same
 // principal, whatever the operating system user is, so a store moves between
 // a host and a container unchanged.
@@ -110,6 +125,24 @@ async function withDatabase<T>(
     await database.close();
   }
 }
+// The export folder follows each committed change of a memory. The person's
+// own folder is written with the person's own authority, whichever agent made
+// the change.
+function exportReader(stateDirectory: string) {
+  return async (last?: ReadonlyMap<string, ExportedMemory>) => withDatabase(stateDirectory, async (database) => {
+    const now = new Date().toISOString();
+    return readExportMemories({ database, now, ...(last === undefined ? {} : { last }), requester: await operationRequester(database, undefined, now) });
+  });
+}
+
+export async function memoryChangedMana(stateDirectory: string): Promise<void> {
+  noteMemoryChange((await assertPrivateStateDirectory(stateDirectory)).root, exportReader(stateDirectory));
+}
+
+export async function exportMemoriesMana(input: { readonly stateDirectory: string }): Promise<ExportStatus | null> {
+  return exportNow((await assertPrivateStateDirectory(input.stateDirectory)).root, exportReader(input.stateDirectory), true);
+}
+
 export async function requesterForGrantMana(input: {
   readonly stateDirectory: string; readonly grantId: string; readonly principalId: string;
   readonly actingAgent?: string; readonly now?: string;
@@ -334,7 +367,7 @@ export async function rememberEvidenceMana(input: {
   readonly requester?: RequesterVector;
   readonly now?: string;
 }): Promise<ExplicitMemoryResult> {
-  return withDatabase(input.stateDirectory, async (database, paths) => {
+  const stored = await withDatabase(input.stateDirectory, async (database, paths) => {
     const now = input.now ?? new Date().toISOString();
     const requester = await operationRequester(database, input.requester, now);
     await refuseOrgTaxonomyWrite(database, input);
@@ -358,6 +391,8 @@ export async function rememberEvidenceMana(input: {
       ...(input.classification === undefined ? {} : { classification: input.classification }),
     });
   });
+  await memoryChangedMana(input.stateDirectory);
+  return stored;
 }
 
 export type RememberInteractionInput = {
@@ -387,7 +422,10 @@ export type RememberInteractionInput = {
 export async function rememberInteractionMana(
   input: RememberInteractionInput & { readonly stateDirectory: string },
 ): Promise<InteractionMemoryResult> {
-  return rememberInteractionOn((write) => withDatabase(input.stateDirectory, write), input);
+  const stored = await rememberInteractionOn((write) => withDatabase(input.stateDirectory, write), input);
+  // A batch updates the search index once, after its last entry.
+  if (input.rebuildProjection !== false) await memoryChangedMana(input.stateDirectory);
+  return stored;
 }
 
 // Issue #176: the same write inside a transaction that the caller holds, so
@@ -564,6 +602,7 @@ export async function rememberBatchMana(input: {
       projectionState = 'degraded';
       process.stderr.write(`Mana batch rebuild degraded: ${batchReason(update.error)}\n`);
     }
+    await memoryChangedMana(input.stateDirectory);
   }
 
   const entries = [...outcomes.values()].sort((left, right) => left.index - right.index);
@@ -660,7 +699,7 @@ export async function dismissMemoryMana(input: {
   readonly requester?: RequesterVector;
   readonly now?: string;
 }): Promise<{ readonly dismissed: boolean }> {
-  return withDatabase(input.stateDirectory, async (database, paths) => {
+  const dismissed = await withDatabase(input.stateDirectory, async (database, paths) => {
     const now = input.now ?? new Date().toISOString();
     const requester = await operationRequester(database, input.requester, now);
     await refuseOrgTaxonomyWrite(database, { priorArtifactId: input.artifactId });
@@ -674,6 +713,8 @@ export async function dismissMemoryMana(input: {
       now,
     });
   });
+  await memoryChangedMana(input.stateDirectory);
+  return dismissed;
 }
 
 export async function getArtifactMana(input: {
@@ -733,20 +774,18 @@ export async function searchMana(input: {
   readonly judge?: JudgmentDeps | undefined;
   readonly onJudgment?: ((judgment: SearchJudgment) => void) | undefined;
 }): Promise<readonly SearchResult[]> {
-  return withDatabase(input.stateDirectory, async (database, paths) => {
+  const found = await withDatabase(input.stateDirectory, async (database) => {
     const now = input.now ?? new Date().toISOString();
-    const startedAt = performance.now();
     const requester = await operationRequester(database, input.requester, now);
-    const found = await searchKnowledge({
+    return await rankedSearch({
       database,
       query: input.query,
       requester,
       evaluatedAt: now,
       ...(input.collectionIds === undefined ? {} : { collectionIds: input.collectionIds }),
     });
-    const results = found;
-    return results;
   });
+  return orderByJudgment(input, found);
 }
 
 // The Library (FRONT-02 §7.3): every keyed item the requester may read, as one
@@ -998,7 +1037,7 @@ export async function authorSkillMana(input: {
 // head, query, authorized list). Not metered: nothing here appends an
 // answer_metered event. A missing provider is a result, not an error.
 
-// Mana Memory orders search results lexically (docs/LOCAL-EDITION.md). The
+// Mana Memory orders search results by their words (local/ranked-search.ts). The
 // server tries this path only when the process names a model provider, and
 // then serves the lexical order after this refusal.
 export async function smartSearchMana(_input: {
@@ -1015,7 +1054,7 @@ export async function smartSearchMana(_input: {
   readonly judge?: JudgmentDeps | undefined;
   readonly onJudgment?: ((judgment: SearchJudgment) => void) | undefined;
 }): Promise<readonly SearchResult[]> {
-  throw new Error('Mana Memory orders search results lexically.');
+  throw new Error('Mana Memory orders search results by their words.');
 }
 
 function contextBoundary(input: {
@@ -1165,8 +1204,8 @@ export async function retrieveContextMana(input: {
       admissionMode: input.admissionMode ?? 'shadow',
       search: async (query) => {
         const explicitUrl = explicitManaMoveUrl(query);
-        // Mana Memory orders candidates lexically.
-        const candidates = async (): Promise<readonly SearchResult[]> => searchKnowledge({
+        // The same order as `mana_search`.
+        const candidates = async (): Promise<readonly SearchResult[]> => rankedSearch({
           database, query, requester, evaluatedAt: now,
           ...(input.collectionIds === undefined ? {} : { collectionIds: input.collectionIds }),
         });
@@ -1224,6 +1263,7 @@ export async function retrieveContextMana(input: {
         return results;
       } } : {}),
       read: async (artifactId) => artifactRead(artifactId, 4),
+      readBlocks: async (artifactIds) => readEvidenceBlocks({ database, artifactIds, requester, evaluatedAt: now }),
       // Mana Memory keeps no evidence feedback and stores no trace.
       usefulness: async () => new Map(),
       storeTrace: async (facts) => (held.trace = retrievalTrace({
@@ -1288,15 +1328,23 @@ export async function storedActivityMana(input: {
 // The Mana plugin, slice C1 (2026-09-30): one MCP session opened by a grant,
 // at most one for the grant in 10 minutes (src/mcp/session-opened.ts). The
 // gate calls this only after it resolved the grant for the request.
+const caughtUp = new Set<string>();
+
 export async function recordMcpSessionOpenedMana(input: {
   readonly stateDirectory: string;
   readonly grantId: string;
   readonly principalId: string;
   readonly actingAgent: string;
   readonly now: string;
-}): Promise<{ readonly recorded: boolean }> {
+}): Promise<{ readonly recorded: boolean; readonly skipped?: 'lock timeout' }> {
   // Mana Memory sends no counts anywhere, so it keeps no session count.
-  void input;
+  // The first session of a process brings the export folder up to date: the
+  // process before it can have stopped between a change and its export. Over
+  // HTTP each request opens a session, so the later ones export nothing.
+  if (!caughtUp.has(input.stateDirectory)) {
+    caughtUp.add(input.stateDirectory);
+    await memoryChangedMana(input.stateDirectory);
+  }
   return { recorded: false };
 }
 
@@ -1357,6 +1405,14 @@ export async function usageMeterMana(_input: {
   readonly now?: string;
 }): Promise<StandingUsage | undefined> {
   return undefined;
+}
+
+// The judge of the person's own token, or none (local/judge.ts).
+export async function judgeForTenantMana(input: {
+  readonly stateDirectory: string;
+  readonly chain: JudgmentDeps | undefined;
+}): Promise<JudgmentDeps | undefined> {
+  return localJudge(input.stateDirectory);
 }
 
 // Mana Memory has no plan and no memory ceiling: a write adds no line.

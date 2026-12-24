@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs';
 import {
   ModelSendNotRecordedError, noteModelRequest, noteModelResponse, recordModelSend, type ModelSendLedger, type ModelSendSurface,
 } from './model-use.ts';
-import { ModelBusyError, ModelUnreachableError, modelUsage, type JsonSchema, type LocalModelProvider, type ModelUsage } from './provider.ts';
+import { ModelBusyError, ModelUnreachableError, modelUsage, requestSignal, type JsonSchema, type LocalModelProvider, type ModelUsage } from './provider.ts';
 
 export const REMOTE_MODEL_ENVIRONMENT = {
   url: 'MANA_MODEL_REMOTE_URL',
@@ -114,7 +114,7 @@ export class RemoteCompatibleClient implements LocalModelProvider {
     this.#ledger = input.sendLedger ?? recordModelSend;
   }
 
-  async #post(surface: ModelSendSurface, body: unknown): Promise<unknown> {
+  async #post(surface: ModelSendSurface, body: unknown, stop?: AbortSignal): Promise<unknown> {
     // Set the path on a copy: a relative URL such as "//other.host" would leave the listed host.
     const target = new URL(this.baseUrl);
     target.pathname = `${this.#basePath}/${SURFACE_PATHS[surface]}`;
@@ -136,7 +136,7 @@ export class RemoteCompatibleClient implements LocalModelProvider {
         headers: { 'content-type': 'application/json', authorization: `Bearer ${this.#token}` },
         body: payload,
         redirect: 'error',
-        signal: AbortSignal.timeout(REMOTE_TIMEOUT_MS),
+        signal: requestSignal(REMOTE_TIMEOUT_MS, stop),
       });
     } catch {
       throw new ModelUnreachableError('Remote model');
@@ -154,7 +154,7 @@ export class RemoteCompatibleClient implements LocalModelProvider {
   }
 
   async structuredChat(input: {
-    readonly system: string; readonly prompt: string; readonly schema: JsonSchema;
+    readonly system: string; readonly prompt: string; readonly schema: JsonSchema; readonly signal?: AbortSignal;
   }): Promise<{ readonly model: string; readonly value: unknown; readonly usage?: ModelUsage }> {
     const envelope = await this.#post('chat', {
       model: this.#chatName,
@@ -163,7 +163,7 @@ export class RemoteCompatibleClient implements LocalModelProvider {
       temperature: 0,
       max_tokens: 4096,
       stream: false,
-    }) as {
+    }, input.signal) as {
       model?: unknown;
       choices?: Array<{ finish_reason?: unknown; message?: { content?: unknown } }>;
       usage?: { prompt_tokens?: unknown; completion_tokens?: unknown };

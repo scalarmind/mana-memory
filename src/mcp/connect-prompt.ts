@@ -9,6 +9,7 @@
 // pastes one prompt (connectedPrompt) or none: the server instructions of
 // initialize carry the same text.
 import { createHash } from 'node:crypto';
+import { tokenVariable } from '../local/agents.ts';
 
 export const RULES_CHANGED_AT = '2026-12-08';
 
@@ -85,6 +86,22 @@ export function connectCommands(input: {
   ];
 }
 
-function shellWord(value: string): string {
+// How each known client registers the HTTP server of one agent. These lines
+// name the environment variable of the token, never the token. The shell
+// expands it in the Claude Code command, which stores the value in its config.
+export function connectHttpCommands(input: { readonly url: string; readonly agent: string }): readonly string[] {
+  const variable = tokenVariable(input.agent);
+  return [
+    `Claude Code: claude mcp add --scope user --transport http mana ${input.url} --header "Authorization: Bearer \${${variable}}"`,
+    `Codex:       codex mcp add mana --url ${input.url} --bearer-token-env-var ${variable}`,
+    'Codex config (~/.codex/config.toml), instead of the command:',
+    '  [mcp_servers.mana]',
+    `  url = "${input.url}"`,
+    `  bearer_token_env_var = "${variable}"`,
+    `Other:       an HTTP MCP server at ${input.url} with the header Authorization: Bearer <the ${variable} value>`,
+  ];
+}
+
+export function shellWord(value: string): string {
   return /^[A-Za-z0-9_./~:@%+-]+$/u.test(value) ? value : `'${value.replaceAll("'", "'\\''")}'`;
 }

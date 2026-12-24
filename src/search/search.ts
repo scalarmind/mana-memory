@@ -133,28 +133,34 @@ scoped_candidates AS MATERIALIZED (
   )
 )`;
   const candidateSource = collectionIds === undefined ? 'authorized_candidates' : 'scoped_candidates';
-  const summaryVector = includeSummary ? `to_tsvector('simple', concat_ws(E'\\n',
+  const summaryVector = `to_tsvector('simple', concat_ws(E'\\n',
       summary.content ->> 'oneLine', summary.content ->> 'brief',
       summary.content #>> '{strongestIdea,text}',
       (SELECT string_agg(element ->> 'text', E'\\n')
        FROM jsonb_array_elements(COALESCE(summary.content -> 'keyElements', '[]'::jsonb)) element)
-    ))` : "''::tsvector";
+    ))`;
+  const readySummary = (alias: string): string => `SELECT content FROM derived.artifact_summary
+    WHERE artifact_id = ${alias}.artifact_id AND status = 'ready'
+      AND prompt_version = $${summaryParameter}
+    ORDER BY generated_at DESC LIMIT 1`;
+  // The vector that decides the match and the rank. A row without a summary
+  // keeps its stored vector, so no pass joins it to an empty one (#907).
+  const lexicalVector = (stored: string): string => `CASE WHEN candidates.summary_search_vector IS NULL THEN ${stored}
+      ELSE candidates.search_vector || candidates.summary_search_vector END`;
   return {
+    // #907: the authorized pass carries the keys, the role and the stored
+    // search vector. A row that matches every term is ranked in the pass that
+    // matches it, so its vector is read once; the phrase rank of a row without
+    // the phrase is 0. A row that matches some terms is ranked only when its
+    // stage is kept. The text, the source facts and the summary are read for
+    // the rows that the query returns.
     sql: `
 WITH authorized_candidates AS MATERIALIZED (
-  SELECT d.artifact_id, d.document_id, d.title, d.body, d.source_url, d.search_vector,
-    a.connection_id, s.source_type, s.native_user_id,
-    COALESCE(a.native_metadata ->> 'content_kind', CASE s.source_type WHEN 'web' THEN 'web_page' ELSE 'x_post' END) AS content_kind,
+  SELECT d.generation_id, d.artifact_id, d.document_id, d.search_vector,
     CASE s.source_type WHEN 'memory' THEN 'memory' WHEN 'project' THEN 'project'
-      WHEN 'skill' THEN 'skill' ELSE 'resource' END AS knowledge_role,
-    memory.memory_type, memory.state AS memory_state,
-    memory.source_artifact_id AS memory_source_artifact_id,
-    memory.valid_from AS memory_valid_from, memory.valid_until AS memory_valid_until,
-    memory.memory_key, ev.recorded_at AS captured_at,
-    d.required_clearance
+      WHEN 'skill' THEN 'skill' ELSE 'resource' END AS knowledge_role
   FROM derived.search_document d
   JOIN canon.artifact a ON a.artifact_id = d.artifact_id
-  JOIN canon.event ev ON ev.seq = a.created_seq
   JOIN canon.policy_exposure e ON e.artifact_id = a.artifact_id
   JOIN canon.source_connection s ON s.connection_id = a.connection_id
   LEFT JOIN canon.memory_record memory ON memory.artifact_id = a.artifact_id
@@ -165,49 +171,78 @@ WITH authorized_candidates AS MATERIALIZED (
     ))
 )${scopeCte},
 summary_candidates AS MATERIALIZED (
-  SELECT candidates.*,
-    ${includeSummary ? 'summary.content' : 'NULL::jsonb'} AS summary_content,
-    ${summaryVector} AS summary_search_vector,
-    candidates.search_vector || ${summaryVector} AS lexical_vector
-  FROM ${candidateSource} candidates
+  SELECT scoped.*, ${includeSummary ? 'summary.search_vector' : 'NULL::tsvector'} AS summary_search_vector
+  FROM ${candidateSource} scoped
   ${includeSummary ? `LEFT JOIN LATERAL (
-    SELECT content FROM derived.artifact_summary
-    WHERE artifact_id = candidates.artifact_id AND status = 'ready'
-      AND prompt_version = $${summaryParameter}
-    ORDER BY generated_at DESC LIMIT 1
+    SELECT ${summaryVector} AS search_vector FROM (${readySummary('scoped')}) summary
+    -- Checked once for the statement: with no ready summary, no row reads the index.
+    WHERE (SELECT EXISTS (
+      SELECT 1 FROM derived.artifact_summary WHERE status = 'ready' AND prompt_version = $${summaryParameter}
+    ))
+    OFFSET 0
   ) summary ON true` : ''}
 ),
 lexical_candidates AS MATERIALIZED (
-  SELECT candidates.*,
-    (lexical_vector @@ plainto_tsquery('simple', $1)) AS lexical_and,
-    (lexical_vector @@ phraseto_tsquery('simple', $1)) AS lexical_phrase,
-    (summary_search_vector @@ to_tsquery('simple', $2)) AS summary_matched,
-    (GREATEST(
-      ts_rank_cd(lexical_vector, plainto_tsquery('simple', $1)) * 4,
-      ts_rank_cd(lexical_vector, to_tsquery('simple', $2))
-    ) + ts_rank_cd(lexical_vector, phraseto_tsquery('simple', $1)) * 2) AS relevance_score
+  SELECT candidates.*, m.lexical_and, m.lexical_phrase,
+    CASE WHEN m.lexical_and THEN GREATEST(
+      ts_rank_cd(v.lexical_vector, plainto_tsquery('simple', $1)) * 4,
+      ts_rank_cd(v.lexical_vector, to_tsquery('simple', $2))
+    ) + CASE WHEN m.lexical_phrase THEN ts_rank_cd(v.lexical_vector, phraseto_tsquery('simple', $1)) * 2 ELSE 0 END
+    END AS and_score
   FROM summary_candidates candidates
-  WHERE lexical_vector @@ to_tsquery('simple', $2)
+  -- to_tsvector gives each word the weight D, so setweight changes nothing: it
+  -- decompresses the stored vector once for all the reads of this pass.
+  CROSS JOIN LATERAL (
+    SELECT ${lexicalVector("setweight(candidates.search_vector, 'D')")} AS lexical_vector OFFSET 0
+  ) v
+  CROSS JOIN LATERAL (
+    SELECT v.lexical_vector @@ plainto_tsquery('simple', $1) AS lexical_and,
+      v.lexical_vector @@ phraseto_tsquery('simple', $1) AS lexical_phrase OFFSET 0
+  ) m
+  WHERE v.lexical_vector @@ to_tsquery('simple', $2)
 ),
 staged_candidates AS MATERIALIZED (
   SELECT candidates.* FROM lexical_candidates candidates
   WHERE candidates.lexical_and
      OR NOT EXISTS (SELECT 1 FROM lexical_candidates precise WHERE precise.lexical_and)
 ),
+ranked_candidates AS MATERIALIZED (
+  SELECT candidates.generation_id, candidates.artifact_id, candidates.document_id,
+    candidates.knowledge_role, candidates.lexical_and, candidates.lexical_phrase,
+    COALESCE(candidates.summary_search_vector @@ to_tsquery('simple', $2), false) AS summary_matched,
+    COALESCE(candidates.and_score, ts_rank_cd(${lexicalVector('candidates.search_vector')}, to_tsquery('simple', $2))) AS relevance_score
+  FROM staged_candidates candidates
+),
 lane_candidates AS (
   SELECT candidates.*, row_number() OVER (
     PARTITION BY knowledge_role ORDER BY relevance_score DESC, artifact_id
   ) AS lane_rank
-  FROM staged_candidates candidates
+  FROM ranked_candidates candidates
+),
+kept_candidates AS MATERIALIZED (
+  SELECT * FROM lane_candidates
+  WHERE lane_rank <= 20
+  ORDER BY relevance_score DESC, artifact_id
+  LIMIT 50
 )
-SELECT artifact_id, document_id, title, body, source_url, connection_id, source_type, native_user_id,
-  content_kind, knowledge_role, memory_type, memory_state, memory_source_artifact_id,
-  memory_valid_from, memory_valid_until, memory_key, captured_at, required_clearance,
-  summary_content, lexical_and, lexical_phrase, summary_matched, relevance_score, lane_rank
-FROM lane_candidates
-WHERE lane_rank <= 20
-ORDER BY relevance_score DESC, artifact_id
-LIMIT 50`,
+SELECT k.artifact_id, k.document_id, d.title, d.body, d.source_url,
+  a.connection_id, s.source_type, s.native_user_id,
+  COALESCE(a.native_metadata ->> 'content_kind', CASE s.source_type WHEN 'web' THEN 'web_page' ELSE 'x_post' END) AS content_kind,
+  k.knowledge_role, memory.memory_type, memory.state AS memory_state,
+  memory.source_artifact_id AS memory_source_artifact_id,
+  memory.valid_from AS memory_valid_from, memory.valid_until AS memory_valid_until,
+  memory.memory_key, ev.recorded_at AS captured_at, d.required_clearance,
+  ${includeSummary ? 'summary.content' : 'NULL::jsonb'} AS summary_content,
+  k.lexical_and, k.lexical_phrase, k.summary_matched, k.relevance_score, k.lane_rank
+FROM kept_candidates k
+JOIN derived.search_document d ON d.generation_id = k.generation_id
+  AND d.artifact_id = k.artifact_id AND d.document_id = k.document_id
+JOIN canon.artifact a ON a.artifact_id = k.artifact_id
+JOIN canon.event ev ON ev.seq = a.created_seq
+JOIN canon.source_connection s ON s.connection_id = a.connection_id
+LEFT JOIN canon.memory_record memory ON memory.artifact_id = a.artifact_id
+${includeSummary ? `LEFT JOIN LATERAL (${readySummary('k')}) summary ON true` : ''}
+ORDER BY k.relevance_score DESC, k.artifact_id`,
     parameters: [
       context.evaluatedAt,
       ...predicate.parameters,
@@ -251,14 +286,16 @@ export function searchSummary(value: unknown): SearchResult['summary'] {
   };
 }
 
-export async function relatedArtifactIsAuthorized(input: {
+// The named artifacts that the predicate admits for the requester, in one statement.
+export async function authorizedRelatedArtifacts(input: {
   readonly database: DatabaseClient;
-  readonly artifactId: string;
+  readonly artifactIds: readonly string[];
   readonly requester: RequesterVector;
   readonly evaluatedAt: string;
   readonly generationId: string;
   readonly authorization: AuthorizationFacts;
-}): Promise<boolean> {
+}): Promise<ReadonlySet<string>> {
+  if (input.artifactIds.length === 0) return new Set();
   const predicate = buildAuthorizationPredicate(input.requester, {
     action: 'search',
     evaluatedAt: input.evaluatedAt,
@@ -269,7 +306,9 @@ export async function relatedArtifactIsAuthorized(input: {
     combinationLimits: {},
     parameterOffset: 3,
   });
-  if (predicate.admitsNothing) return false;
+  if (predicate.admitsNothing) return new Set();
+  // One id keeps the equality, so its plan stays one index read.
+  const single = input.artifactIds.length === 1;
   const result = await input.database.query<{ artifact_id: string }>(`
 WITH authorized_candidates AS MATERIALIZED (
   SELECT d.artifact_id
@@ -278,19 +317,51 @@ WITH authorized_candidates AS MATERIALIZED (
   JOIN canon.policy_exposure e ON e.artifact_id = a.artifact_id
   JOIN canon.source_connection s ON s.connection_id = a.connection_id
   LEFT JOIN canon.memory_record memory ON memory.artifact_id = a.artifact_id
-  WHERE d.artifact_id = $1
+  WHERE d.artifact_id = ${single ? '$1' : 'ANY($1::text[])'}
     AND ${predicate.sql}
     AND (s.source_type <> 'memory' OR (
       memory.state = 'active' AND memory.valid_from <= $2::timestamptz
       AND (memory.valid_until IS NULL OR memory.valid_until > $2::timestamptz)
     ))
 )
-SELECT artifact_id FROM authorized_candidates WHERE artifact_id = $1`, [
-    input.artifactId,
+SELECT artifact_id FROM authorized_candidates GROUP BY artifact_id HAVING count(*) = 1`, [
+    single ? input.artifactIds[0] : [...input.artifactIds],
     input.evaluatedAt,
     ...predicate.parameters,
   ]);
-  return result.rows.length === 1;
+  return new Set(result.rows.map((row) => row.artifact_id));
+}
+
+// The visible provenance of each hit: the edges of all hits come from one read,
+// and the predicate then decides each related artifact in one more statement.
+export async function visibleProvenance(
+  input: Omit<Parameters<typeof authorizedRelatedArtifacts>[0], 'artifactIds'> & { readonly hitIds: readonly string[] },
+): Promise<ReadonlyMap<string, SearchResult['provenance']>> {
+  if (input.hitIds.length === 0) return new Map();
+  const edges = (await input.database.query<{
+    from_kind: string; from_id: string; to_kind: string; to_id: string; edge_type: string;
+  }>(`SELECT from_kind, from_id, to_kind, to_id, edge_type
+      FROM canon.provenance_edge
+      WHERE (from_kind = 'artifact' AND from_id = ANY($1::text[]))
+         OR (to_kind = 'artifact' AND to_id = ANY($1::text[]))
+      ORDER BY edge_type, from_kind, from_id, to_kind, to_id`, [[...input.hitIds]])).rows;
+  const relatedTo = (artifactId: string, edge: typeof edges[number]): string | null => (
+    edge.from_kind === 'artifact' && edge.from_id !== artifactId ? edge.from_id
+      : edge.to_kind === 'artifact' && edge.to_id !== artifactId ? edge.to_id : null
+  );
+  const edgesOf = input.hitIds.map((id) => [id, edges.filter((edge) => (
+    (edge.from_kind === 'artifact' && edge.from_id === id) || (edge.to_kind === 'artifact' && edge.to_id === id)
+  ))] as const);
+  const readable = await authorizedRelatedArtifacts({
+    ...input,
+    artifactIds: [...new Set(edgesOf.flatMap(([id, own]) => own.flatMap((edge) => relatedTo(id, edge) ?? [])))],
+  });
+  return new Map(edgesOf.map(([id, own]) => [id, own.filter((edge) => {
+    const related = relatedTo(id, edge);
+    return related === null || readable.has(related);
+  }).map((edge) => ({
+    fromKind: edge.from_kind, fromId: edge.from_id, toKind: edge.to_kind, toId: edge.to_id, edgeType: edge.edge_type,
+  }))]));
 }
 
 type SearchInput = {
@@ -369,39 +440,12 @@ async function searchInTransaction(input: SearchInput, ownTransaction: boolean):
       lexical.andText, lexical.orTsquery, ...withoutSummary.parameters,
     ]);
   }
+  const provenance = await visibleProvenance({
+    database: input.database, requester: input.requester, evaluatedAt: input.evaluatedAt, generationId, authorization,
+    hitIds: candidates.rows.map((row) => row.artifact_id),
+  });
   const results: SearchResult[] = [];
   for (const row of candidates.rows) {
-    const edges = await input.database.query<{
-      from_kind: string;
-      from_id: string;
-      to_kind: string;
-      to_id: string;
-      edge_type: string;
-    }>(
-      `SELECT from_kind, from_id, to_kind, to_id, edge_type
-       FROM canon.provenance_edge
-       WHERE (from_kind = 'artifact' AND from_id = $1)
-          OR (to_kind = 'artifact' AND to_id = $1)
-       ORDER BY edge_type, from_kind, from_id`,
-      [row.artifact_id],
-    );
-    const visibleEdges: typeof edges.rows = [];
-    for (const edge of edges.rows) {
-      const relatedId = edge.from_kind === 'artifact' && edge.from_id !== row.artifact_id
-        ? edge.from_id
-        : edge.to_kind === 'artifact' && edge.to_id !== row.artifact_id
-          ? edge.to_id
-          : null;
-      if (relatedId !== null && !await relatedArtifactIsAuthorized({
-        database: input.database,
-        artifactId: relatedId,
-        requester: input.requester,
-        evaluatedAt: input.evaluatedAt,
-        generationId,
-        authorization,
-      })) continue;
-      visibleEdges.push(edge);
-    }
     const summary = searchSummary(row.summary_content);
     const memory = row.memory_type === null || row.memory_state !== 'active'
       || row.memory_source_artifact_id === null || row.memory_valid_from === null ? undefined : {
@@ -432,13 +476,7 @@ async function searchInTransaction(input: SearchInput, ownTransaction: boolean):
         connectionId: row.connection_id,
         nativeUserId: row.native_user_id,
       },
-      provenance: visibleEdges.map((edge) => ({
-        fromKind: edge.from_kind,
-        fromId: edge.from_id,
-        toKind: edge.to_kind,
-        toId: edge.to_id,
-        edgeType: edge.edge_type,
-      })),
+      provenance: provenance.get(row.artifact_id) ?? [],
       matching: {
         lexicalPasses: [
           ...(row.lexical_and ? ['and' as const] : []),

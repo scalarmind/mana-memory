@@ -47,8 +47,21 @@ export type StructuredGenerationProvider = {
     readonly system: string;
     readonly prompt: string;
     readonly schema: JsonSchema;
+    // Stops the request, and any later request of the same call.
+    readonly signal?: AbortSignal;
+    // For an answer longer than the default of Bedrock, 2,048 tokens. The
+    // other providers always give MODEL_OUTPUT_TOKENS_LARGE.
+    readonly maxOutputTokens?: typeof MODEL_OUTPUT_TOKENS_LARGE;
   }): Promise<{ readonly model: string; readonly value: unknown; readonly usage?: ModelUsage }>;
 };
+
+export const MODEL_OUTPUT_TOKENS_LARGE = 4_096;
+
+// The time limit of one request, with the stop of the caller when it has one.
+export function requestSignal(timeoutMs: number, stop: AbortSignal | undefined): AbortSignal {
+  const timeout = AbortSignal.timeout(timeoutMs);
+  return stop === undefined ? timeout : AbortSignal.any([timeout, stop]);
+}
 
 // The service name that an error names for each provider.
 export const MODEL_SERVICE_NAMES = { ollama: 'Ollama', lmstudio: 'LM Studio', bedrock: 'Bedrock', remote: 'Remote model' } as const;

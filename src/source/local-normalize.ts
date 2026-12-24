@@ -134,7 +134,8 @@ export function normalizeLocalFile(input: {
       nativeId: localRevisionNativeId(stableNativeId, contentSha256),
       bytes: input.bytes,
       body: document.body,
-      checkedText: text,
+      // The review of #612 (#619): the checks also read a title from the filename.
+      checkedText: `${document.title}\n${text}`,
       dedupe: {
         normalizedText: document.body,
         authorId: stableNativeId,

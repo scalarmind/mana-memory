@@ -1,5 +1,6 @@
 import { policyEpochFromCount } from '../audit/event-ledger.ts';
 import type { DatabaseClient } from '../storage/database.ts';
+import { exceedsGrant } from './access-segments.ts';
 import type { PolicyEpoch, RequesterVector } from './types.ts';
 
 export type AuthorizationFacts = {
@@ -21,11 +22,12 @@ export async function authorizationFacts(
   const epoch = await currentPolicyEpoch(database);
   const grantId = requester.identity.grantId;
   if (grantId === undefined) return { currentPolicyEpoch: epoch, grantRevoked: false };
-  const result = await database.query<{ revoked_seq: number | bigint | null }>(
-    'SELECT revoked_seq FROM canon.grant_record WHERE grant_id = $1', [grantId],
+  const result = await database.query<{ revoked_seq: number | bigint | null; scopes: unknown }>(
+    'SELECT revoked_seq, scopes FROM canon.grant_record WHERE grant_id = $1', [grantId],
   );
+  const row = result.rows[0];
   return {
     currentPolicyEpoch: epoch,
-    grantRevoked: result.rows[0] === undefined || result.rows[0].revoked_seq !== null,
+    grantRevoked: row === undefined || row.revoked_seq !== null || await exceedsGrant(database, requester, row.scopes),
   };
 }
