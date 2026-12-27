@@ -2,9 +2,12 @@ import { buildAuthorizationPredicate } from '../authorization/predicate.ts';
 import type { RequesterVector } from '../authorization/types.ts';
 import { authorizationFacts } from '../authorization/evaluation.ts';
 import type { DatabaseClient } from '../storage/database.ts';
+import { shownTitle } from '../security/content-checks.ts';
 import { sha256Hex } from '../knowledge/artifact-identity.ts';
 import { resolveCollectionScope } from '../knowledge/collections.ts';
 import { requesterPolicyFingerprint } from './plan.ts';
+import { readableArtifactIds } from './read.ts';
+import { CURRENT_SKILL_SQL } from './search.ts';
 import { SUMMARY_PROMPT_VERSION } from '../resolution/summary.ts';
 
 export type StandingContextItem = {
@@ -101,7 +104,9 @@ function standingPackKey(input: {
 }): string {
   const envelope = [...input.collectionIds].sort().join(',');
   return `scp_${sha256Hex([
-    'akh:standing-context:v2',
+    // v3: a pack stored before the title check holds the titles as they were,
+    // and one from before the skill filter can hold an old skill version.
+    'akh:standing-context:v3',
     input.requester.identity.principalId,
     input.requester.identity.actingAgent ?? '',
     input.requester.policyEpoch.toString(),
@@ -151,6 +156,18 @@ function storedItemsValidAt(items: readonly StandingContextItem[], evaluatedAt: 
   });
 }
 
+async function stillReadable(
+  input: { readonly database: DatabaseClient; readonly requester: RequesterVector; readonly evaluatedAt: string },
+  items: readonly StandingContextItem[],
+): Promise<boolean> {
+  const artifactIds = [...new Set(items.map((item) => item.artifactId))];
+  if (artifactIds.length === 0) return true;
+  const readable = await readableArtifactIds({
+    database: input.database, artifactIds, requester: input.requester, evaluatedAt: input.evaluatedAt,
+  });
+  return artifactIds.every((artifactId) => readable.has(artifactId));
+}
+
 export async function standingContextPack(input: {
   readonly database: DatabaseClient;
   readonly requester: RequesterVector;
@@ -183,8 +200,13 @@ export async function standingContextPack(input: {
   const storedItems = validStoredItems(
     (held.rows[0]?.content as { items?: unknown } | undefined)?.items,
   );
+  // An audience that narrows moves the policy version of its artifacts at the
+  // commit (issue #967), and a rebuild after the commit keeps the pack key
+  // until it ends. So a stored pack is reused only while this requester still
+  // reads each of its items.
   if (held.rows[0] !== undefined && storedItems !== null
-    && storedItemsValidAt(storedItems, input.evaluatedAt)) {
+    && storedItemsValidAt(storedItems, input.evaluatedAt)
+    && await stillReadable(input, storedItems)) {
     return {
       packKey, generationId, policyEpoch: input.requester.policyEpoch.toString(),
       collectionIds,
@@ -247,6 +269,7 @@ WITH authorized_candidates AS MATERIALIZED (
         AND (memory.valid_until IS NULL OR memory.valid_until > $1::timestamptz))
       OR s.source_type = 'project'
       OR s.source_type = 'skill')
+    AND ${CURRENT_SKILL_SQL}
 )${scopeCte},
 ranked_candidates AS (
   SELECT candidates.*, summary.content ->> 'oneLine' AS one_line,
@@ -285,8 +308,8 @@ ORDER BY knowledge_role, lane_rank`, [
       documentId: row.document_id,
       knowledgeRole: row.knowledge_role,
       contentKind: row.content_kind ?? 'unknown',
-      title: row.title,
-      oneLine: oneLineText(row.one_line ?? row.block_text ?? row.title),
+      title: shownTitle(row.title),
+      oneLine: oneLineText(row.one_line ?? row.block_text ?? shownTitle(row.title)),
       sourceUrl: row.source_url,
       blockId: row.block_id,
       evidenceText: row.block_text === null ? null : boundedEvidence(row.block_text),

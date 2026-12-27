@@ -211,6 +211,10 @@ export async function activeContextGenerationId(database: DatabaseClient): Promi
   return result.rows[0]?.generation_id ?? null;
 }
 
+// How often the build reads the active search generation again when an
+// activation came first. Each miss needs one more activation meanwhile.
+const ACTIVE_SEARCH_READS = 10;
+
 export async function rebuildContextProjection(input: {
   readonly database: { transaction<T>(callback: (transaction: DatabaseTransaction) => Promise<T>): Promise<T> };
   readonly now: string;
@@ -236,9 +240,14 @@ export async function rebuildContextProjection(input: {
     // update that holds the row already is committed before this read
     // returns. The table lock above excludes an update since slice W4b; the
     // row lock also holds a full rebuild's activation, which waits on it.
-    const search = await transaction.query<{ generation_id: string; built_from_seq: number | bigint | string }>(
+    // A read that waits for an activation finds no row when the activation
+    // commits: the row it waited for is no longer active, and the snapshot of
+    // that statement is older than the new one. The next read sees the new one.
+    const activeSearch = () => transaction.query<{ generation_id: string; built_from_seq: number | bigint | string }>(
       'SELECT generation_id, built_from_seq FROM derived.projection_generation WHERE active AND validated FOR SHARE',
     );
+    let search = await activeSearch();
+    for (let again = 0; again < ACTIVE_SEARCH_READS && search.rows.length === 0; again += 1) search = await activeSearch();
     const searchGenerationId = search.rows[0]?.generation_id;
     if (searchGenerationId === undefined) throw new Error('Mana has no active search projection.');
     const appliedSeq = BigInt(search.rows[0]?.built_from_seq ?? 0);

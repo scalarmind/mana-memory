@@ -4,12 +4,14 @@
 // these fields, so it reaches no write that the command line cannot make
 // directly. An unknown command or field is refused.
 import {
+  meaningMana,
   exportMemoriesMana, grantLocalAgentMana, listMemoriesMana, rememberInteractionMana, revokeLocalAgentMana, searchMana, verifyLedgerMana,
 } from '../application.ts';
 import { sha256Hex } from '../knowledge/artifact-identity.ts';
 import { assertPrivateStateDirectory } from '../storage/state-directory.ts';
 import type { SearchJudgment } from '../search/judged.ts';
 import { exportFolderOf, readExportStatus, setExportFolder, treeShown, type ExportStatus } from './export-folder.ts';
+import type { MeaningView } from './meaning.ts';
 import { judgeView, judgmentLine, localJudge, switchJudge, testJudge, type JudgeView } from './judge.ts';
 import { actingAgentOf, agentName, readAgents, tokenVariable, writeAgents } from './agents.ts';
 
@@ -31,7 +33,10 @@ export type AdminRequest =
   | { readonly verb: 'judge-status' }
   | { readonly verb: 'judge-on' }
   | { readonly verb: 'judge-off' }
-  | { readonly verb: 'judge-test' };
+  | { readonly verb: 'judge-test' }
+  | { readonly verb: 'meaning-status' }
+  | { readonly verb: 'meaning-on' }
+  | { readonly verb: 'meaning-off' };
 
 // The export folder with its last export, or null when none is set.
 export type ExportView = { readonly folder: string; readonly status: ExportStatus | null } | null;
@@ -44,6 +49,8 @@ export type AdminResults = {
     readonly results: readonly { readonly artifactId: string; readonly title: string | null; readonly excerpt: string }[];
     // Which order the results are in.
     readonly judgment: string;
+    // Why the words decided alone, when the model was not ready in time.
+    readonly late?: string;
   };
   readonly 'memory-list': readonly { readonly memoryKey: string | null; readonly title: string | null }[];
   readonly verify: { readonly ok: true; readonly events: number } | { readonly ok: false; readonly brokenAt: string; readonly rule: string };
@@ -56,8 +63,12 @@ export type AdminResults = {
   readonly 'judge-on': JudgeView;
   readonly 'judge-off': JudgeView;
   readonly 'judge-test': { readonly works: boolean; readonly line: string };
+  readonly 'meaning-status': MeaningView;
+  readonly 'meaning-on': MeaningView;
+  readonly 'meaning-off': MeaningView;
 };
 
+const LIST_PAGE = 100;
 const FIELDS: Readonly<Record<AdminRequest['verb'], { readonly required: readonly string[]; readonly optional: readonly string[] }>> = {
   'agent-add': { required: ['name', 'tokenSha256'], optional: [] },
   'agent-remove': { required: ['name'], optional: [] },
@@ -74,6 +85,9 @@ const FIELDS: Readonly<Record<AdminRequest['verb'], { readonly required: readonl
   'judge-on': { required: [], optional: [] },
   'judge-off': { required: [], optional: [] },
   'judge-test': { required: [], optional: [] },
+  'meaning-status': { required: [], optional: [] },
+  'meaning-on': { required: [], optional: [] },
+  'meaning-off': { required: [], optional: [] },
 };
 
 // The request a socket carries, checked field by field.
@@ -144,11 +158,13 @@ async function run(stateDirectory: string, request: AdminRequest): Promise<Admin
     }
     case 'search': {
       let judgment: SearchJudgment | undefined;
+      let late: string | undefined;
       const judge = await localJudge(stateDirectory);
-      const found = await searchMana({ stateDirectory, query: request.query, judge, onJudgment: (held) => { judgment = held; } });
+      const found = await searchMana({ stateDirectory, query: request.query, judge, onJudgment: (held) => { judgment = held; }, onWordsAlone: (why) => { late = `searched by words alone: ${why}`; }, onUnread: (line) => { late = line; } });
       return {
         results: found.slice(0, 10).map((result) => ({ artifactId: result.artifactId, title: result.title, excerpt: result.excerpt })),
         judgment: judge === undefined ? judgmentLine(undefined) : found.length === 0 ? 'not judged: no result' : judgmentLine(judgment),
+        ...(late === undefined ? {} : { late }),
       };
     }
     case 'judge-on':
@@ -159,12 +175,25 @@ async function run(stateDirectory: string, request: AdminRequest): Promise<Admin
       return judgeView(stateDirectory);
     case 'judge-test':
       return testJudge(stateDirectory);
+    case 'meaning-status':
+      return meaningMana({ stateDirectory });
+    case 'meaning-on':
+    case 'meaning-off':
+      return meaningMana({ stateDirectory, on: request.verb === 'meaning-on' });
     case 'memory-list': {
       const prefix = request.prefix;
-      const memories = await listMemoriesMana({
-        stateDirectory, state: 'active', limit: 100, ...(prefix === undefined ? {} : { memoryKeyPrefix: prefix }),
-      });
-      return memories.map((memory) => ({ memoryKey: memory.memoryKey ?? null, title: memory.title ?? null }));
+      const listed: { readonly memoryKey: string | null; readonly title: string | null }[] = [];
+      let after: string | undefined;
+      // One page holds 100. A list that ends there reads as lost memories.
+      for (;;) {
+        const page = await listMemoriesMana({
+          stateDirectory, state: 'active', limit: LIST_PAGE,
+          ...(prefix === undefined ? {} : { memoryKeyPrefix: prefix }), ...(after === undefined ? {} : { after }),
+        });
+        listed.push(...page.map((memory) => ({ memoryKey: memory.memoryKey ?? null, title: memory.title ?? null })));
+        after = page.at(-1)?.artifactId;
+        if (page.length < LIST_PAGE) return listed;
+      }
     }
     case 'verify': {
       const walked = await verifyLedgerMana({ stateDirectory });

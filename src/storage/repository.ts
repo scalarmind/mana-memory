@@ -160,28 +160,32 @@ export async function registerSourceConnection(input: {
   // registrations cannot both see a free place.
   readonly admit?: (transaction: DatabaseTransaction) => Promise<void>;
 }): Promise<{ readonly connectionId: string; readonly created: boolean }> {
-  return input.database.transaction(async (transaction) => {
-    if (input.admit !== undefined) await lockTenantLedger(transaction);
-    if (input.legacySource !== undefined) {
-      // The tenant clause keeps a session that row-level security does not
-      // bind (a database owner) from adopting another tenant's connection.
-      const legacy = await transaction.query<{ connection_id: string }>(
-        `SELECT connection_id FROM canon.source_connection
-          WHERE connection_id = $1 AND tenant_id = current_setting('app.tenant_id', true)`,
-        [input.legacySource.connectionId],
-      );
-      if (legacy.rows.length > 0) {
-        return { connectionId: input.legacySource.connectionId, created: false };
-      }
-    }
-    const existing = await transaction.query<{ connection_id: string }>(
+  const candidates = [
+    ...(input.legacySource === undefined ? [] : [input.legacySource.connectionId]),
+    input.source.connectionId,
+  ];
+  // The legacy form of the source wins over the current one. The tenant
+  // clause keeps a session that row-level security does not bind (a database
+  // owner) from adopting another tenant's connection.
+  const held = async (transaction: DatabaseTransaction): Promise<string | undefined> => {
+    const rows = (await transaction.query<{ connection_id: string }>(
       `SELECT connection_id FROM canon.source_connection
-        WHERE connection_id = $1 AND tenant_id = current_setting('app.tenant_id', true)`,
-      [input.source.connectionId],
-    );
-    if (existing.rows.length > 0) {
-      return { connectionId: input.source.connectionId, created: false };
+        WHERE connection_id = ANY($1::text[]) AND tenant_id = current_setting('app.tenant_id', true)`,
+      [candidates],
+    )).rows.map((row) => row.connection_id);
+    return candidates.find((candidate) => rows.includes(candidate));
+  };
+  return input.database.transaction(async (transaction) => {
+    // A connection that exists is the usual case, and this read takes no
+    // lock. When it is absent, the read under the ledger lock decides: the
+    // first calls of a person arrive together, and each call after the first
+    // waits here and then finds the row of the first one.
+    let existing = await held(transaction);
+    if (existing === undefined) {
+      await lockTenantLedger(transaction);
+      existing = await held(transaction);
     }
+    if (existing !== undefined) return { connectionId: existing, created: false };
     if (input.admit !== undefined) await input.admit(transaction);
     const event = await appendEvent(transaction, {
       type: 'source_connected',
@@ -217,12 +221,19 @@ export async function authorizeSourceConnection(input: {
   readonly now: string;
 }): Promise<void> {
   await input.database.transaction(async (transaction) => {
-    const found = await transaction.query<{ status: string }>(
-      'SELECT status FROM canon.source_connection WHERE connection_id = $1',
-      [input.connectionId],
-    );
-    if (found.rows[0] === undefined) throw new Error('The source connection does not exist.');
-    if (found.rows[0].status === 'authorized') return;
+    const status = async (): Promise<string> => {
+      const found = await transaction.query<{ status: string }>(
+        'SELECT status FROM canon.source_connection WHERE connection_id = $1',
+        [input.connectionId],
+      );
+      if (found.rows[0] === undefined) throw new Error('The source connection does not exist.');
+      return found.rows[0].status;
+    };
+    if (await status() === 'authorized') return;
+    // Two calls can read the status before one of them changes it. The read
+    // under the ledger lock keeps the change, and its event, to one.
+    await lockTenantLedger(transaction);
+    if (await status() === 'authorized') return;
     const event = await appendEvent(transaction, {
       type: 'native_policy_changed',
       payload: { connection_id: input.connectionId, status: 'authorized' },
@@ -877,8 +888,9 @@ export async function quarantineArtifactClosure(input: {
     // The lock comes before the closure read, so a capture that is under way
     // cannot add a descendant that the event does not name.
     await lockTenantLedger(transaction);
+    // A deleted record too, so nobody restores it only to contain it (#1361).
     const root = await transaction.query<{ artifact_id: string }>(
-      'SELECT artifact_id FROM canon.artifact WHERE artifact_id = $1 AND deleted_seq IS NULL',
+      'SELECT artifact_id FROM canon.artifact WHERE artifact_id = $1',
       [input.artifactId],
     );
     if (root.rows.length === 0) throw new Error('The artifact is not available.');

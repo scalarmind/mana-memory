@@ -1,4 +1,4 @@
-import { checkContent } from './content-checks.ts';
+import { checkContent, cleanTitle, shownTitle } from './content-checks.ts';
 import { appendEvent, lockTenantLedger } from '../storage/repository.ts';
 import type { DatabaseClient, DatabaseTransaction } from '../storage/database.ts';
 import type { BlobStore } from '../storage/blob-store.ts';
@@ -43,7 +43,7 @@ export async function listQuarantinedArtifacts(
     artifactId: row.artifact_id,
     connectionId: row.connection_id,
     sourceNativeId: row.source_native_id,
-    title: row.title,
+    title: row.title === null ? null : shownTitle(row.title),
     findings: findingCodes(row.findings),
   }));
 }
@@ -94,6 +94,7 @@ export async function releaseQuarantinedArtifact(input: {
     const verdict = checkContent({
       bytes,
       text,
+      title: cleanTitle(held.title),
       links: Array.isArray(held.links)
         ? held.links.filter((item): item is string => typeof item === 'string') : [],
       maximumBytes: bytes.byteLength,

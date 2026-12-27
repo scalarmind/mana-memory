@@ -4,6 +4,7 @@
 // canonical. Pure: the caller lists what the requester may read, and this
 // module only renders. Deterministic names and content: a re-export after no
 // change produces no diff, and no file carries a generation time.
+import { shownTitle } from '../security/content-checks.ts';
 
 export type MirrorMemory = {
   // Null for a memory with no key: the caller then names its path.
@@ -73,7 +74,7 @@ function memoryFile(memory: MirrorMemory): MirrorFile | null {
       ['type', memory.memoryType],
       ['revision', memory.artifactId],
       ...(memory.version === undefined ? [] : [['version', memory.version] as const]),
-      ['title', memory.title],
+      ['title', shownTitle(memory.title)],
       ['creator', memory.creatorPrincipal],
       ...(memory.createdAt === undefined ? [] : [['created', memory.createdAt] as const]),
       ['observed', memory.observedAt],
@@ -96,7 +97,7 @@ function recordFile(record: MirrorRecord): MirrorFile | null {
       ['revision', record.revisionId],
       ['revision_number', record.revisionNumber],
       ['artifact', record.artifactId],
-      ['title', record.title],
+      ['title', shownTitle(record.title)],
       ['creator', record.creatorPrincipal],
       ['created', record.createdAt],
     ]) + `\n${record.body.trim()}\n`,

@@ -45,3 +45,27 @@ export function resolveAudience(input: {
   }
   throw new Error('The memory audience is not available.');
 }
+
+export type AudienceChange = 'widened' | 'narrowed' | 'changed';
+
+// What a new audience does to the readers of a record; null when it is the same.
+export function audienceChange(
+  prior: readonly string[], next: readonly string[], writerPrincipal: string,
+): AudienceChange | null {
+  if (prior.length === next.length && prior.every((id) => next.includes(id))) return null;
+  if (prior.length !== 1 || next.length !== 1) return 'changed';
+  if (next[0] === tenantSegmentId()) return 'widened';
+  return next[0] === privateSegmentId(writerPrincipal) ? 'narrowed' : 'changed';
+}
+
+// Who reads a record, in the words that an agent tells the person.
+// One person reads every label here.
+export function readersInWords(segmentIds: readonly string[], writerPrincipal: string, _label: unknown, _names?: unknown, _alone?: boolean): string {
+  if (segmentIds.includes(privateSegmentId(writerPrincipal))) return 'only you';
+  return segmentIds.includes(tenantSegmentId()) ? 'you, in each agent of this store' : 'not known';
+}
+
+// One person reads this store, so no write takes a record away from another.
+export function takesReadersAway(_prior: readonly string[], _next: readonly string[], _writerPrincipal: string): boolean {
+  return false;
+}

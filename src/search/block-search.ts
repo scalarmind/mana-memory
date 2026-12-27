@@ -2,8 +2,9 @@ import { buildAuthorizationPredicate } from '../authorization/predicate.ts';
 import type { RequesterVector } from '../authorization/types.ts';
 import { authorizationFacts } from '../authorization/evaluation.ts';
 import type { DatabaseClient } from '../storage/database.ts';
+import { shownTitle } from '../security/content-checks.ts';
 import { resolveCollectionScope } from '../knowledge/collections.ts';
-import { activeGenerationId } from './search.ts';
+import { activeGenerationId, CURRENT_SKILL_SQL } from './search.ts';
 import { prepareLexicalQuery } from './query.ts';
 
 export const EVIDENCE_BLOCK_SEARCH_MODES = ['exact_phrase', 'lexical'] as const;
@@ -189,6 +190,7 @@ WITH authorized_candidates AS MATERIALIZED (
       memory.state = 'active' AND memory.valid_from <= $3::timestamptz
       AND (memory.valid_until IS NULL OR memory.valid_until > $3::timestamptz)
     ) OR session.message_id IS NOT NULL)
+    AND ${CURRENT_SKILL_SQL}
     ${windowClauses.join('\n    ')}
 )${scopeCte},
 matched_blocks AS MATERIALIZED (
@@ -246,7 +248,7 @@ LIMIT ${limit + 1}`, [
       endOffset: row.end_offset,
       text: row.text,
       contentSha256: row.content_sha256,
-      title: row.title,
+      title: shownTitle(row.title),
       sourceUrl: row.source_url,
       contentKind: row.content_kind ?? (row.source_type === 'web' ? 'web_page' : 'x_post'),
       source: { type: row.source_type, connectionId: row.connection_id },

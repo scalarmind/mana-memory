@@ -9,12 +9,14 @@ import { LOCAL_PERSON, memoryChangedMana } from '../application.ts';
 import { parseAdminRequest, runAdminCommand } from '../local/admin-commands.ts';
 import { startAdminSocket } from '../local/admin-socket.ts';
 import { settleExports } from '../local/export-folder.ts';
+import { settleMeaning, wakeMeaning } from '../local/meaning.ts';
 import { agentForToken, readAgents, type LocalAgent } from '../local/agents.ts';
 import { answerSettings } from '../local/settings-http.ts';
 import { SettingsSessions } from '../local/settings-sessions.ts';
 import { createDatabaseRuntime } from '../storage/database.ts';
 import { assertPrivateStateDirectory } from '../storage/state-directory.ts';
 import type { RetrievalBounds } from '../config/bounds.ts';
+import { clientNameOf, startsWithoutRecords } from './start-records.ts';
 import { createManaMcpServer, openGrantSession, standingInstructions, type McpBinding } from './server.ts';
 
 export const LOCAL_HTTP_PORT = 8765;
@@ -117,7 +119,9 @@ export async function startLocalHttpServer(input: {
     const allowedActions = await openGrantSession(binding, { run });
     // The build reads every standing record, and only the opening answer sends it.
     const instructions = context.authInfo?.extra?.['instructed'] === true
-      ? await instructionsBuild(binding, { run, ...bounds }) : undefined;
+      ? await instructionsBuild(binding, {
+        run, ...bounds, withoutRecords: startsWithoutRecords(context.authInfo.extra['clientName'] as string | null, binding.actingAgent),
+      }) : undefined;
     return createManaMcpServer(binding, {
       run, ...bounds, ...(instructions === undefined ? {} : { instructions }),
       allowedActions: allowedActions ?? [],
@@ -150,6 +154,12 @@ export async function startLocalHttpServer(input: {
         await writeResponse(await run(async () => answerSettings({ request, sessions, stateDirectory: input.stateDirectory })), out);
         return;
       }
+      if (path === '/') {
+        // Many people open the bare address first.
+        out.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' });
+        out.end('Mana Memory runs here. Agents connect to /mcp. For the settings page, run: mana settings\nWith Docker: docker compose exec mana mana settings\n');
+        return;
+      }
       if (path !== '/mcp') {
         deny(out, 404, 'Not found.');
         return;
@@ -161,9 +171,12 @@ export async function startLocalHttpServer(input: {
         return;
       }
       const request = await webRequest(incoming);
-      const instructed = carriesInstructions(await request.clone().text());
+      const opened = await request.clone().text();
+      const instructed = carriesInstructions(opened);
+      // Behind the answer: the opening of a session never waits for the model.
+      if (instructed) void wakeMeaning(paths.root).catch(() => undefined);
       const response = await handler.fetch(request, {
-        authInfo: { token: agent.tokenSha256, clientId: agent.name, scopes: [], extra: { instructed } },
+        authInfo: { token: agent.tokenSha256, clientId: agent.name, scopes: [], extra: { instructed, clientName: clientNameOf(opened) } },
       });
       await writeResponse(response, out);
     })().catch((error: unknown) => {
@@ -194,7 +207,7 @@ export async function startLocalHttpServer(input: {
     process.stderr.write(`Mana Memory admin socket is off: ${error instanceof Error ? error.message : String(error)}\n`);
     return undefined;
   });
-  // The export folder catches up with what an earlier process left undone.
+  // The export folder and the vectors catch up with what an earlier process left undone.
   await run(async () => memoryChangedMana(input.stateDirectory));
   return {
     port: bound,
@@ -203,6 +216,7 @@ export async function startLocalHttpServer(input: {
       await new Promise<void>((done) => { server.close(() => done()); });
       await handler.close();
       await settleExports();
+      await settleMeaning();
       await runtime.close();
     },
   };

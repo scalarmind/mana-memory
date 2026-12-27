@@ -1,5 +1,6 @@
 import { sha256Hex } from '../knowledge/artifact-identity.ts';
 import { appendEvent, lockTenantLedger } from '../storage/repository.ts';
+import { namedRowsSql, rowOfArtifactSql } from '../storage/named-rows.ts';
 import type { DatabaseClient, DatabaseTransaction } from '../storage/database.ts';
 import { rebuildContextProjection } from '../context/projection.ts';
 import { privateSegmentId } from '../authorization/access-segments.ts';
@@ -58,29 +59,32 @@ const ELIGIBLE_DOCUMENT_COUNT_SQL = `SELECT count(*) AS count FROM canon.documen
 // is ineligible, each row's policy version equals its exposure, and each row
 // has its two provenance anchors.
 function validationCountsSql(scope: 'all' | 'only' | 'except'): string {
-  const scoped = (column: string) => (scope === 'only' ? `
-       AND ${column} = ANY($2::text[])` : scope === 'except' ? `
+  const scoped = (column: string) => (scope === 'except' ? `
        AND NOT (${column} = ANY($2::text[]))` : '');
+  const artifacts = scope === 'only' ? namedRowsSql('canon.artifact', '$2') : 'canon.artifact';
+  const documents = scope === 'only'
+    ? namedRowsSql('derived.search_document', '$2', 'one.generation_id = $1')
+    : 'derived.search_document';
   return `SELECT
-    (SELECT count(*) FROM canon.document_version d
-       JOIN canon.artifact a ON a.artifact_id = d.artifact_id
+    (SELECT count(*) FROM ${artifacts} a
+       CROSS JOIN ${rowOfArtifactSql('canon.document_version', 'a.artifact_id')} d
        JOIN canon.source_connection s ON s.connection_id = a.connection_id
       WHERE ${eligibleSql}${scoped('a.artifact_id')}) AS canonical,
-    (SELECT count(*) FROM derived.search_document d
+    (SELECT count(*) FROM ${documents} d
       WHERE d.generation_id = $1${scoped('d.artifact_id')}) AS projected,
-    (SELECT count(*) FROM derived.search_document d
-       JOIN canon.artifact a ON a.artifact_id = d.artifact_id
+    (SELECT count(*) FROM ${documents} d
+       CROSS JOIN ${rowOfArtifactSql('canon.artifact', 'd.artifact_id')} a
        JOIN canon.source_connection s ON s.connection_id = a.connection_id
       WHERE d.generation_id = $1${scoped('d.artifact_id')} AND (
         d.lifecycle_state <> 'PUBLISHED'
         OR d.security_status = 'QUARANTINED'
         OR NOT (${eligibleSql})
       )) AS ineligible,
-    (SELECT count(*) FROM derived.search_document d
-       LEFT JOIN canon.policy_exposure e ON e.artifact_id = d.artifact_id
+    (SELECT count(*) FROM ${documents} d
+       LEFT JOIN ${rowOfArtifactSql('canon.policy_exposure', 'd.artifact_id')} e ON true
       WHERE d.generation_id = $1${scoped('d.artifact_id')}
         AND (e.artifact_id IS NULL OR e.policy_version <> d.policy_version)) AS missing_policy,
-    (SELECT count(*) FROM derived.search_document d
+    (SELECT count(*) FROM ${documents} d
       WHERE d.generation_id = $1${scoped('d.artifact_id')} AND (
         NOT EXISTS (
           SELECT 1 FROM canon.provenance_edge p
@@ -411,8 +415,8 @@ export function projectedRowsSql(input: { readonly restrictTo?: string }): strin
   if (input.restrictTo !== undefined && !QUERY_PARAMETER.test(input.restrictTo)) {
     throw new Error('The projection restriction must name one query parameter.');
   }
-  const restriction = input.restrictTo === undefined ? '' : `
-      AND a.artifact_id = ANY(${input.restrictTo}::text[])`;
+  const artifacts = input.restrictTo === undefined
+    ? 'canon.artifact' : namedRowsSql('canon.artifact', input.restrictTo);
   return `SELECT $1 AS generation_id, a.artifact_id, d.document_id, d.title, d.body, d.source_url,
       a.lifecycle_state, a.security_status,
       ${knowledgeFieldSql('s.source_type')} AS knowledge_field,
@@ -452,12 +456,12 @@ export function projectedRowsSql(input: { readonly restrictTo?: string }): strin
       ) END AS scope_identifiers,
       '["search", "get", "history", "explain"]'::jsonb AS allowed_actions,
       false AS dedicated_access_required, '[]'::jsonb AS combination_groups, e.policy_version
-    FROM canon.document_version d
-    JOIN canon.artifact a ON a.artifact_id = d.artifact_id
+    FROM ${artifacts} a
+    CROSS JOIN ${rowOfArtifactSql('canon.document_version', 'a.artifact_id')} d
     JOIN canon.source_connection s ON s.connection_id = a.connection_id
-    JOIN canon.policy_exposure e ON e.artifact_id = a.artifact_id
-    LEFT JOIN canon.artifact_label label ON label.artifact_id = a.artifact_id
-    WHERE ${eligibleSql}${restriction}`;
+    CROSS JOIN ${rowOfArtifactSql('canon.policy_exposure', 'a.artifact_id')} e
+    LEFT JOIN ${rowOfArtifactSql('canon.artifact_label', 'a.artifact_id')} label ON true
+    WHERE ${eligibleSql}`;
 }
 
 // The session actors that heldSegments reads for the rows of $1: the actor of
@@ -476,6 +480,24 @@ const SESSION_ACTORS_SQL = `SELECT DISTINCT session.actor_principal
 export async function closureAudience(transaction: DatabaseClient, ids: readonly string[]): Promise<string> {
   const actors = await transaction.query<{ actor_principal: string }>(SESSION_ACTORS_SQL, [[...ids]]);
   return JSON.stringify(sessionAudience(actors.rows.map((row) => row.actor_principal)));
+}
+
+// The artifacts whose search rows one statement writes. A row costs its text
+// index, about 0.6 ms on a calm machine and 3 ms on a busy one, so one
+// statement for a whole import or a whole store grew past the request bound
+// (issue #1368).
+const SEARCH_ROWS_PER_STATEMENT = 500;
+
+async function insertSearchRows(
+  transaction: DatabaseTransaction, generationId: string, audience: string, ids: readonly string[],
+): Promise<void> {
+  for (let start = 0; start < ids.length; start += SEARCH_ROWS_PER_STATEMENT) {
+    await transaction.query(
+      `INSERT INTO derived.search_document(${SEARCH_DOCUMENT_COLUMNS})
+      ${projectedRowsSql({ restrictTo: '$3' })}`,
+      [generationId, audience, ids.slice(start, start + SEARCH_ROWS_PER_STATEMENT)],
+    );
+  }
 }
 
 // The search rows of `ids` in one generation, replaced by the rows that the
@@ -503,11 +525,7 @@ export async function replaceSearchRows(
     'DELETE FROM derived.search_document WHERE generation_id = $1 AND artifact_id = ANY($2::text[])',
     [generationId, [...ids]],
   );
-  await transaction.query(
-    `INSERT INTO derived.search_document(${SEARCH_DOCUMENT_COLUMNS})
-    ${projectedRowsSql({ restrictTo: '$3' })}`,
-    [generationId, audience, [...ids]],
-  );
+  await insertSearchRows(transaction, generationId, audience, ids);
   return { validation: await validateSearchProjection(transaction, generationId, ids) };
 }
 
@@ -515,11 +533,13 @@ export async function replaceSearchRows(
 // A valid build is marked validated; only the activation makes it active.
 async function buildGeneration(transaction: DatabaseTransaction, now: string, limits: ClosureLimits): Promise<BuiltGeneration> {
   const count = await transaction.query<{ count: number | bigint }>(ELIGIBLE_DOCUMENT_COUNT_SQL);
-  const head = await transaction.query<{ seq: number | bigint }>(
-    'SELECT COALESCE(max(seq), 0) AS seq FROM canon.event',
+  // The transaction names the build: two first writes of a tenant can build at
+  // the same millisecond from the same head, and each needs its own row.
+  const head = await transaction.query<{ seq: number | bigint; build: string }>(
+    'SELECT COALESCE(max(seq), 0) AS seq, pg_current_xact_id()::text AS build FROM canon.event',
   );
   const builtFrom = BigInt(head.rows[0]?.seq ?? 0);
-  const generationId = `gen_${sha256Hex(`akh:search-generation:v1:${now}:${builtFrom}`).slice(0, 32)}`;
+  const generationId = `gen_${sha256Hex(`akh:search-generation:v2:${now}:${builtFrom}:${head.rows[0]?.build}`).slice(0, 32)}`;
   await transaction.query(
     `INSERT INTO derived.projection_generation(
       generation_id, validated, active, built_from_seq, created_at
@@ -535,11 +555,8 @@ async function buildGeneration(transaction: DatabaseTransaction, now: string, li
     'SELECT DISTINCT actor_principal FROM canon.agent_session',
   );
   const audience = JSON.stringify(sessionAudience(sessionActors.rows.map((row) => row.actor_principal)));
-  await transaction.query(
-    `INSERT INTO derived.search_document(${SEARCH_DOCUMENT_COLUMNS})
-    ${projectedRowsSql({})}`,
-    [generationId, audience],
-  );
+  const artifacts = await transaction.query<{ artifact_id: string }>('SELECT artifact_id FROM canon.artifact ORDER BY artifact_id');
+  await insertSearchRows(transaction, generationId, audience, artifacts.rows.map((row) => row.artifact_id));
   const whole = await validateSearchProjection(transaction, generationId);
   let validation = whole;
   let pending: readonly string[] = [];

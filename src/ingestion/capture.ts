@@ -2,12 +2,14 @@ import { SKILL_MAXIMUM_PARTS, SKILL_PART_MAXIMUM_BYTES, skillPartClass } from '.
 import type { DatabaseTransaction } from '../storage/database.ts';
 import { deriveArtifactIdentity, sha256Hex } from '../knowledge/artifact-identity.ts';
 import { evidenceBlocksForDocument, normalizeDocument } from '../knowledge/document.ts';
-import { checkContent, type SecurityVerdict } from '../security/content-checks.ts';
+import { checkContent, cleanTitle, TITLE_REFUSAL, titleFindings, type SecurityVerdict } from '../security/content-checks.ts';
 import type { NormalizedXArtifact } from '../source/x-normalize.ts';
+import { removeUnnamedBlobsQuietly, storeBlobs, type CleanupDatabase } from '../storage/blob-cleanup.ts';
 import type { BlobStore } from '../storage/blob-store.ts';
 import {
   appendEvent, lockTenantLedger, markArtifactsQuarantined, quarantineClosureArtifactIds,
 } from '../storage/repository.ts';
+import { planMayRefuseMemory, refuseMemoryPastPlan } from '../account/plan.ts';
 import { currentPolicyEpoch } from '../authorization/evaluation.ts';
 import { refuseRestrictedSourceAudience } from '../authorization/taxonomy.ts';
 
@@ -86,6 +88,8 @@ export type NormalizedArtifact = Omit<NormalizedXArtifact, 'role' | 'contentType
     readonly changeSummary: string | null;
     readonly staticFindings: readonly string[];
     readonly creatorPrincipal: string;
+    // The current version that the write was made from; null for a new key.
+    readonly priorVersionId?: string | null;
     // The bundle's parts beside the body (Move 187); their bytes are already
     // in the blob store, and contentSha256 is then the manifest digest.
     readonly parts?: readonly {
@@ -189,7 +193,7 @@ async function beginSkillVersion(
     || record.license.trim() !== record.license || record.license.length < 1 || record.license.length > 128
     || !/^[0-9a-f]{64}$/u.test(record.contentSha256)
     || (record.role === 'reference') !== (record.referenceArtifactId === null)
-    || (record.role === 'adaptation') !== (record.changeSummary !== null)) {
+    || (record.role === 'adaptation' && record.changeSummary === null)) {
     throw new Error('The governed skill version is not valid.');
   }
   let upstream: URL;
@@ -280,10 +284,25 @@ async function finishSkillVersion(
     await transaction.query(
       `INSERT INTO canon.provenance_edge(
         from_kind, from_id, to_kind, to_id, edge_type, created_seq
-      ) VALUES ('artifact', $1, 'artifact', $2, 'adapted_from', $3)`,
+      ) VALUES ('artifact', $1, 'artifact', $2, 'adapted_from', $3)
+      ON CONFLICT DO NOTHING`,
       [artifactId, record.referenceArtifactId, version.event.sequence],
     );
   }
+}
+
+async function currentSkill(transaction: DatabaseTransaction, record: NonNullable<Prepared['skillRecord']>) {
+  return (await transaction.query<{ skill_version_id: string; content_sha256: string }>(
+    `SELECT skill_version_id, content_sha256 FROM canon.skill_version WHERE skill_key = $1 AND role = $2
+     ORDER BY created_seq DESC LIMIT 1`, [record.skillKey, record.role],
+  )).rows[0];
+}
+
+// Whether a skill write whose bytes are stored already is still a change: a
+// later version is current, so the write brings the earlier text back.
+async function isEarlierSkillVersion(transaction: DatabaseTransaction, record: NonNullable<Prepared['skillRecord']>): Promise<boolean> {
+  const current = await currentSkill(transaction, record);
+  return current !== undefined && current.content_sha256 !== record.contentSha256;
 }
 
 async function beginProjectRevision(
@@ -422,33 +441,79 @@ async function finishProjectRevision(
   }
 }
 
+// Another write came between the read that this write is made from and its
+// transaction. This write stored nothing, and the same call can succeed now.
+export class ConcurrentWrite extends Error {}
+// That other write took the memory key, or superseded the prior.
+export class MemoryKeyRace extends ConcurrentWrite {}
+// That other write stored a version of the skill key.
+export class SkillKeyRace extends ConcurrentWrite {}
+
 export async function captureArtifacts(input: {
-  readonly database: { transaction<T>(callback: (transaction: DatabaseTransaction) => Promise<T>): Promise<T> };
+  readonly database: CleanupDatabase;
   readonly blobStore: BlobStore;
   readonly connectionId: string;
   readonly artifacts: readonly NormalizedArtifact[];
   readonly actorPrincipal: string;
   readonly actorAgent?: string | null;
   readonly now: string;
+  // Files that a row of this write names beside the artifacts: skill parts.
+  readonly attachedFiles?: readonly Uint8Array[];
+  // The last step of the transaction, under the ledger lock: an error here
+  // stores nothing.
+  readonly beforeCommit?: (transaction: DatabaseTransaction, outcomes: readonly CaptureOutcome[]) => Promise<void>;
 }): Promise<readonly CaptureOutcome[]> {
-  const prepared: Prepared[] = [];
-  for (const artifact of input.artifacts) {
+  // Every artifact is checked before the first byte is stored: a memory that
+  // is refused for its title leaves no evidence behind.
+  const checked = input.artifacts.map((artifact) => {
+    // The title in its stored form. An absent one comes from the body.
+    const title = cleanTitle(artifact.documentInput.title ?? '');
     const securityVerdict = checkContent({
       bytes: artifact.bytes,
       text: artifact.checkedText ?? artifact.body,
+      title,
       links: artifact.documentInput.links,
       nativeSensitive: artifact.nativeSensitive,
       ...(artifact.maximumBytes === undefined ? {} : { maximumBytes: artifact.maximumBytes }),
     });
     if (securityVerdict.status === 'quarantined' && artifact.securityDisposition === 'reject') {
-      throw new Error('The artifact failed the pre-persistence security check.');
+      throw new Error(titleFindings(title).length > 0 ? TITLE_REFUSAL
+        : 'The artifact failed the pre-persistence security check.');
     }
-    const blob = await input.blobStore.put(artifact.bytes);
-    prepared.push({
-      ...artifact, blobSha256: blob.sha256, byteCount: blob.bytes, securityVerdict,
-    });
+    return { artifact, securityVerdict };
+  });
+  // The same rule for a memory past the plan: it is refused before its bytes
+  // are stored. The check under the ledger lock below decides.
+  if (planMayRefuseMemory(input.now) && input.artifacts.some(({ memoryRecord: memory }) => memory !== undefined
+    && memory.priorArtifactId === null && (memory.initialState ?? 'active') === 'active')) {
+    await input.database.transaction(async (transaction) => refuseMemoryPastPlan(transaction, input.now));
   }
+  const files = new Map<string, Uint8Array>();
+  const prepared: Prepared[] = checked.map(({ artifact, securityVerdict }) => {
+    const blobSha256 = sha256Hex(artifact.bytes);
+    files.set(blobSha256, artifact.bytes);
+    return { ...artifact, blobSha256, byteCount: artifact.bytes.byteLength, securityVerdict };
+  });
+  for (const bytes of input.attachedFiles ?? []) files.set(sha256Hex(bytes), bytes);
+  // A refused write names none of its files. A write that matched a stored
+  // artifact, or that was held, can leave some unnamed too.
+  const removeUnnamed = () => removeUnnamedBlobsQuietly({
+    database: input.database, blobStore: input.blobStore, hashes: files.keys(),
+  });
+  let outcomes: readonly CaptureOutcome[];
+  try {
+    outcomes = await captureInTransaction(input, prepared, files);
+  } catch (error) {
+    await removeUnnamed();
+    throw error;
+  }
+  if (outcomes.some((one) => one.outcome !== 'captured')) await removeUnnamed();
+  return outcomes;
+}
 
+async function captureInTransaction(
+  input: Parameters<typeof captureArtifacts>[0], prepared: readonly Prepared[], files: ReadonlyMap<string, Uint8Array>,
+): Promise<readonly CaptureOutcome[]> {
   return input.database.transaction(async (transaction) => {
     // The session tenant scopes identity v2. The same fail-closed fact
     // feeds the tenant_id column default; an unbound session refuses.
@@ -459,6 +524,9 @@ export async function captureArtifacts(input: {
     if (tenantId === null) {
       throw new Error('The capture transaction has no session tenant.');
     }
+    // Before the ledger lock, so no other write of the tenant waits on the
+    // blob store.
+    await storeBlobs(transaction, input.blobStore, files);
     // The ledger lock comes before the session row lock and the project
     // record row lock below, in the order of every writer that appends
     // first (slice X1).
@@ -484,6 +552,11 @@ export async function captureArtifacts(input: {
       });
       const verdict = item.securityVerdict;
       const quarantined = verdict.status === 'quarantined';
+      const priorSkill = item.skillRecord?.priorVersionId;
+      if (item.skillRecord !== undefined && priorSkill !== undefined
+        && ((await currentSkill(transaction, item.skillRecord))?.skill_version_id ?? null) !== priorSkill) {
+        throw new SkillKeyRace('The skill key holds another current version.');
+      }
       if (item.sessionMessageRecord !== undefined) {
         const session = await transaction.query<{ status: string; actor_principal: string }>(
           `SELECT status, actor_principal FROM canon.agent_session
@@ -498,7 +571,7 @@ export async function captureArtifacts(input: {
           [item.sessionMessageRecord.sessionId],
         );
         if (Number(next.rows[0]?.ordinal ?? -1) + 1 !== item.sessionMessageRecord.ordinal) {
-          throw new Error('The agent session message order is not valid.');
+          throw new ConcurrentWrite('The agent session message order is not valid.');
         }
       }
       const native = await transaction.query<{
@@ -527,8 +600,10 @@ export async function captureArtifacts(input: {
         // that nobody can read.
         const governed = item.skillRecord !== undefined || item.projectRecord !== undefined;
         if (governed && existing.rows[0]?.deleted === true) throw new Error(DELETED_MATCH);
+        // A text that the checks hold stays held when it is sent again, also when
+        // another version of the same body is readable.
         const unreadable = governed && outcome === 'duplicate'
-          && existing.rows[0]?.security_status === 'QUARANTINED';
+          && (quarantined || existing.rows[0]?.security_status === 'QUARANTINED');
         outcomes.push({
           nativeId: item.nativeId,
           outcome: newlyQuarantined || unreadable ? 'quarantined' : outcome,
@@ -580,6 +655,12 @@ export async function captureArtifacts(input: {
             );
             await markArtifactsQuarantined(transaction, affectedArtifactIds, event.sequence);
           }
+        }
+        // Issue #1409: a new version on the stored artifact, not a silent no-op.
+        if (item.skillRecord !== undefined && outcome === 'duplicate' && !unreadable
+          && nativeRow.security_status === 'CLEAN' && await isEarlierSkillVersion(transaction, item.skillRecord)) {
+          const version = await beginSkillVersion(transaction, item, nativeRow.artifact_id, input.actorAgent ?? null, input.now);
+          await finishSkillVersion(transaction, item, nativeRow.artifact_id, version, input.now);
         }
         continue;
       }
@@ -886,6 +967,7 @@ export async function captureArtifacts(input: {
           await refuseRestrictedSourceAudience(transaction, memory.sourceArtifactId);
         }
         const initialState = memory.initialState ?? 'active';
+        if (memory.priorArtifactId === null && initialState === 'active') await refuseMemoryPastPlan(transaction, input.now);
         // Issue #500: the memory layer reads the key before this transaction,
         // so another writer can activate the key between. Under the ledger
         // lock the key holds at most the prior this write supersedes.
@@ -895,7 +977,7 @@ export async function captureArtifacts(input: {
              WHERE memory_key = $1 AND state = 'active'`, [memory.memoryKey],
           )).rows[0];
           if (holder !== undefined && holder.artifact_id !== memory.priorArtifactId) {
-            throw new Error('The memory key holds another active record.');
+            throw new MemoryKeyRace('The memory key holds another active record.');
           }
         }
         if (memory.priorArtifactId !== null && initialState === 'active') {
@@ -920,7 +1002,8 @@ export async function captureArtifacts(input: {
           if (prior.rows[0]?.state !== 'active' || prior.rows[0]?.deleted_seq !== null
             || memory.changeReason === null
             || (prior.rows[0].memory_key !== null && prior.rows[0].memory_key !== memory.memoryKey)) {
-            throw new Error('The prior memory is not available for correction.');
+            const refusal = 'The prior memory is not available for correction.';
+            throw prior.rows[0]?.state === 'superseded' ? new MemoryKeyRace(refusal) : new Error(refusal);
           }
           const superseded = await appendEvent(transaction, {
             type: 'memory_superseded',
@@ -964,10 +1047,15 @@ export async function captureArtifacts(input: {
           `INSERT INTO canon.memory_state_history(artifact_id, state, event_seq)
            VALUES ($1, $2, $3)`, [identity.artifactId, initialState, event.sequence],
         );
-        const memberships = await transaction.query<{ collection_id: string }>(
-          `SELECT collection_id FROM canon.collection_membership
-           WHERE artifact_id = $1 AND removed_seq IS NULL ORDER BY collection_id`,
-          [memory.sourceArtifactId],
+        // A correction also keeps the collections of the record it corrects, as
+        // a project revision does: without them, a correction written with no
+        // collection takes the key out of a bound process for good (#805).
+        const memberships = await transaction.query<{ collection_id: string; artifact_id: string }>(
+          `SELECT DISTINCT ON (collection_id) collection_id, artifact_id FROM canon.collection_membership
+           WHERE artifact_id = ANY($1::text[]) AND removed_seq IS NULL
+           ORDER BY collection_id, (artifact_id = $2) DESC`,
+          [[memory.sourceArtifactId, ...(memory.priorArtifactId === null ? [] : [memory.priorArtifactId])],
+            memory.sourceArtifactId],
         );
         for (const membership of memberships.rows) {
           const membershipEvent = await appendEvent(transaction, {
@@ -975,7 +1063,7 @@ export async function captureArtifacts(input: {
             payload: {
               collection_id: membership.collection_id,
               artifact_id: identity.artifactId,
-              inherited_from_artifact_id: memory.sourceArtifactId,
+              inherited_from_artifact_id: membership.artifact_id,
             },
             recordedAt: input.now,
             validFrom: input.now,
@@ -1000,6 +1088,7 @@ export async function captureArtifacts(input: {
         artifactId: identity.artifactId,
       });
     }
+    await input.beforeCommit?.(transaction, outcomes);
     return outcomes;
   });
 }

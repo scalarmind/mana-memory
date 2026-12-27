@@ -6,6 +6,7 @@ import { sha256Hex } from '../knowledge/artifact-identity.ts';
 import type { EvidenceBlock } from '../knowledge/document.ts';
 import type { BlobStore } from '../storage/blob-store.ts';
 import type { DatabaseClient } from '../storage/database.ts';
+import { shownTitle } from '../security/content-checks.ts';
 import type { MemoryState } from '../memory/explicit.ts';
 import { activeGenerationId } from './search.ts';
 
@@ -112,6 +113,9 @@ export type ArtifactFamily = {
 // search candidate queries do, so a proposed, rejected, superseded or expired
 // memory stays outside retrieval. A list admits a memory in a named state in
 // any window; only the memory module names one. A non-memory row is unaffected.
+// A superseded version in such a list needs its own authorization and that of
+// its current head (#1425): the correction can raise the label or narrow the
+// audience, and the stored version keeps its own.
 export type MemoryReadStates = 'current' | readonly MemoryState[];
 
 function memoryStateCondition(
@@ -133,14 +137,66 @@ function memoryStateCondition(
     throw new Error('The memory read states are not valid.');
   }
   return {
-    sql: `(memory.artifact_id IS NULL OR memory.state = ANY($${parameterIndex}::text[]))`,
+    sql: `(memory.artifact_id IS NULL OR (memory.state = ANY($${parameterIndex}::text[])
+      AND ${VERSION_RELEASED}))`,
     parameter: [...memoryStates],
   };
 }
 
+// The condition on a memory row beside releasedVersions.
+export const VERSION_RELEASED = "(memory.state <> 'superseded' OR memory.artifact_id IN (SELECT version_id FROM released_versions))";
+
+// Only a record that was active once is a revision of its prior: a proposal
+// also names the live memory it would correct, and corrects nothing yet.
+export const WAS_ACTIVE = (record: string): string => `EXISTS (
+    SELECT 1 FROM canon.memory_state_history history
+     WHERE history.artifact_id = ${record} AND history.state = 'active')`;
+
+// The current head of each superseded version among the sought artifacts. The
+// head is the last revision that was active, also after its dismissal. The walk
+// takes all versions as one set, because no index serves a superseded
+// successor. UNION ends it at a seen record, so a cycle has no head.
+export function versionHeads(sought: string): string {
+  return `version_walk(version_id, artifact_id, tenant_id) AS (
+  SELECT d.artifact_id, d.artifact_id, d.tenant_id FROM canon.memory_record d
+  WHERE ${sought} AND d.state = 'superseded'
+  UNION
+  SELECT walk.version_id, later.artifact_id, later.tenant_id
+  FROM version_walk walk
+  JOIN canon.memory_record later ON later.prior_artifact_id = walk.artifact_id AND later.tenant_id = walk.tenant_id
+  WHERE ${WAS_ACTIVE('later.artifact_id')}
+), version_head AS MATERIALIZED (
+  SELECT walk.version_id, walk.artifact_id FROM version_walk walk
+  WHERE walk.artifact_id <> walk.version_id AND NOT EXISTS (
+    SELECT 1 FROM canon.memory_record later
+    WHERE later.prior_artifact_id = walk.artifact_id AND later.tenant_id = walk.tenant_id
+      AND ${WAS_ACTIVE('later.artifact_id')})
+)`;
+}
+
+// The superseded versions among the sought artifacts ($1) whose current head
+// the same predicate admits. A version with no head is not released. A walk
+// that ends at a superseded record lost the link to its head: it is refused too.
+// A statement that starts with it needs WITH RECURSIVE.
+export function releasedVersions(sought: string, predicateSql: string): string {
+  return `${versionHeads(sought)}, released_versions AS MATERIALIZED (
+  SELECT head.version_id FROM version_head head
+  LEFT JOIN (
+    SELECT a.artifact_id FROM derived.search_document d
+    JOIN canon.artifact a ON a.artifact_id = d.artifact_id
+    JOIN canon.policy_exposure e ON e.artifact_id = a.artifact_id
+    JOIN canon.memory_record record ON record.artifact_id = a.artifact_id AND record.state IN ('active', 'rejected')
+    WHERE d.artifact_id IN (SELECT artifact_id FROM version_head)
+      AND ${predicateSql}
+  ) readable ON readable.artifact_id = head.artifact_id
+  GROUP BY head.version_id HAVING bool_and(readable.artifact_id IS NOT NULL)
+)`;
+}
+
 // What one candidate query looks for, and what it returns of the artifacts
 // that it admits: one artifact ($1 is its id), one list ($1 is the id array)
-// by its ids or with its texts, or the keyed memories after one key ($1).
+// by its ids or with its texts, the keyed memories after one
+// key ($1), or those under one key prefix ($1).
 const READ_TARGETS = {
   one: { condition: 'd.artifact_id = $1', result: 'SELECT * FROM authorized_candidates WHERE artifact_id = $1' },
   list: {
@@ -151,6 +207,10 @@ const READ_TARGETS = {
   memories: {
     condition: 'memory.memory_key COLLATE "C" > $1',
     result: 'SELECT artifact_id, memory_key FROM authorized_candidates ORDER BY memory_key COLLATE "C", artifact_id',
+  },
+  family: {
+    condition: 'left(memory.memory_key, length($1)) = $1',
+    result: 'SELECT artifact_id, memory_key FROM authorized_candidates',
   },
 } as const;
 
@@ -181,9 +241,10 @@ function readCandidateQuery(
     return { sql: 'SELECT NULL WHERE FALSE', parameters: [], denied: true };
   }
   const memory = memoryStateCondition(memoryStates, evaluatedAt, 2 + predicate.parameters.length);
+  const released = memoryStates === 'current' ? '' : `${releasedVersions(READ_TARGETS[target].condition, predicate.sql)}, `;
   return {
     sql: `
-WITH authorized_candidates AS MATERIALIZED (
+WITH RECURSIVE ${released}authorized_candidates AS MATERIALIZED (
   SELECT d.artifact_id, d.document_id, d.title, d.body, d.source_url,
     v.author_id, v.author_name, v.created_at, v.language, v.links,
     a.connection_id, a.source_native_id, a.blob_sha256, a.bytes, a.content_type, a.native_metadata,
@@ -436,7 +497,7 @@ export async function readArtifact(input: {
     identity: {
       artifactId: candidate.artifact_id,
       documentId: candidate.document_id,
-      title: candidate.title,
+      title: shownTitle(candidate.title),
       sourceUrl: candidate.source_url,
       sourceType: candidate.source_type,
     },
@@ -513,7 +574,7 @@ export async function readableTexts(
 ): Promise<ReadonlyMap<string, { readonly title: string; readonly body: string }>> {
   if (input.artifactIds.length === 0) return new Map();
   const rows = await readableRows<{ artifact_id: string; title: string; body: string }>(input, 'texts', [...input.artifactIds]);
-  return new Map(rows.map((row) => [row.artifact_id, { title: row.title, body: row.body }]));
+  return new Map(rows.map((row) => [row.artifact_id, { title: shownTitle(row.title), body: row.body }]));
 }
 
 // The keyed memories after one key, in code-point order. A key is listed
@@ -524,6 +585,32 @@ export async function readableMemoriesAfter(
 ): Promise<readonly { readonly artifactId: string; readonly memoryKey: string }[]> {
   const rows = await readableRows<{ artifact_id: string; memory_key: string }>(input, 'memories', input.after);
   return rows.map((row) => ({ artifactId: row.artifact_id, memoryKey: row.memory_key }));
+}
+
+// How many active memories under one key prefix the requester may read now, as
+// one number: no title and no body leaves the database. `except` is one key
+// that does not count.
+export async function readableMemoryCount(input: ReaderInput & {
+  readonly prefix: string; readonly except: string; readonly collectionIds?: readonly string[];
+}): Promise<number> {
+  const generationId = await activeGenerationId(input.database);
+  if (generationId === null) return 0;
+  const prepared = readCandidateQuery(
+    input.requester, 'get', input.evaluatedAt, generationId,
+    await authorizationFacts(input.database, input.requester), 'family', 'current',
+  );
+  if (prepared.denied) return 0;
+  const next = prepared.parameters.length + 2;
+  const { rows } = await input.database.query<{ count: number }>(
+    `SELECT count(*)::int AS count FROM (${prepared.sql}) seen
+     WHERE seen.memory_key <> $${next}::text
+       AND ($${next + 1}::text[] IS NULL OR EXISTS (
+         SELECT 1 FROM canon.collection_membership member
+         WHERE member.artifact_id = seen.artifact_id AND member.removed_seq IS NULL
+           AND member.collection_id = ANY($${next + 1}::text[])))`,
+    [input.prefix, ...prepared.parameters, input.except, input.collectionIds === undefined ? null : [...input.collectionIds]],
+  );
+  return rows[0]?.count ?? 0;
 }
 
 // The evidence blocks that readArtifact returns at level 4, for one list. An
@@ -599,7 +686,7 @@ export async function readArtifactFamily(input: {
                 : relation === 'reposts' ? 'repost target'
                   : relation === 'replies_to' ? 'reply context' : 'post';
     members.push({
-      artifactId, title: candidate.title, preview: preview(candidate.body),
+      artifactId, title: shownTitle(candidate.title), preview: preview(candidate.body),
       sourceUrl: candidate.source_url,
       contentKind: kind, label, relation,
     });

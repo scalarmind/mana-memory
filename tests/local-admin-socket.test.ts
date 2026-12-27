@@ -5,9 +5,11 @@ import { createConnection } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
+import { rememberBatchMana } from '../src/application.ts';
 import { main } from '../src/cli.ts';
 import { parseAdminRequest } from '../src/local/admin-commands.ts';
 import { ADMIN_SOCKET, requestAdminSocket, startAdminSocket } from '../src/local/admin-socket.ts';
+import { DEFAULT_RETRIEVAL_BOUNDS } from '../src/config/bounds.ts';
 import { startLocalHttpServer } from '../src/mcp/local-http.ts';
 import { openDatabase, StoreOpenElsewhere } from '../src/storage/database.ts';
 import { assertPrivateStateDirectory } from '../src/storage/state-directory.ts';
@@ -153,4 +155,19 @@ test('An admin command refuses a __proto__ field.', () => {
     const request: unknown = JSON.parse(`{"verb":"search","query":"x","__proto__":${held}}`);
     assert.throws(() => parseAdminRequest(request), /takes no field __proto__/u);
   }
+});
+
+test('memory list names every memory, also after the first hundred.', async (t) => {
+  const { stateDirectory, cli } = await store(t);
+  assert.equal((await cli('meaning', 'off')).status, 0);
+  for (const part of [0, 1]) {
+    // A slow machine stores them all too: the batch has no deadline here.
+    const stored = await rememberBatchMana({ stateDirectory, bounds: { ...DEFAULT_RETRIEVAL_BOUNDS, batchDeadlineMs: Number.POSITIVE_INFINITY }, entries: Array.from({ length: 60 }, (_, place) => ({
+      interactionId: `list-${part}-${place}`, memoryType: 'case' as const, memoryKey: `note/list-${part}-${place}`, text: `Shelf ${part} holds box ${place}.`,
+    })) });
+    assert.deepEqual([stored.written, stored.unprocessed], [60, 0]);
+  }
+  const { text } = await cli('memory', 'list');
+  assert.equal(new Set(text.split('\n').map((line) => line.split('\t')[0])).size, 120);
+  assert.equal((await cli('memory', 'list', '--prefix', 'note/list-1-')).text.split('\n').length, 60);
 });

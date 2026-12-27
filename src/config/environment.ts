@@ -57,6 +57,9 @@ export const ENVIRONMENT_CATALOG: Readonly<Record<string, Validator>> = Object.f
   MANA_DEMO_TENANT_ID: tenantId,
   MANA_BLOB_URL: s3OrFileUrl,
   MANA_APPLY_MIGRATIONS: flag,
+  // Issue #1471: 1 lets the hourly run erase an organization 30 days after its
+  // closing. Unset or 0: the run prints what would go and changes nothing.
+  MANA_ERASE_CLOSED_ORGANIZATIONS: flag,
   // Company edition (step 3): unset is cloud; company reads the licence file.
   MANA_EDITION: oneOf(['cloud', 'company']),
   MANA_LICENCE_FILE: absolutePath,

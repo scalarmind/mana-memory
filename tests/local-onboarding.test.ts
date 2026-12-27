@@ -109,7 +109,13 @@ test('A record with no title takes the first line of its text, and the published
   await cli(['init', '--state', stateDirectory]);
   await cli(['remember', '--key', 'note/one', '--text', 'The first line.\nMore words.', '--state', stateDirectory]);
   await cli(['remember', '--key', 'note/two', '--text', 'x'.repeat(200), '--state', stateDirectory]);
+  // A note of Obsidian starts with a line of dashes: that is a text, not an option.
+  assert.equal((await cli(['remember', '--key', 'note/dashes', '--text', '---\ntags: garden\n---\nThe kiln is old.', '--state', stateDirectory])).status, 0);
+  assert.equal((await cli(['remember', '--key', 'note/none', '--text', '--title', 'x', '--state', stateDirectory])).status, 1);
+  assert.equal((await cli(['remember', '--key', 'note/none', '--text', '', '--state', stateDirectory])).status, 1);
   const { text } = await cli(['memory', 'list', '--state', stateDirectory]);
+  assert.match(text, /^note\/dashes\ttags: garden$/mu);
+  assert.doesNotMatch(text, /note\/none/u);
   assert.match(text, /^note\/one\tThe first line\.$/mu);
   assert.match(text, /^note\/two\tx{79}…$/mu);
   for (const value of ['0', '70000', 'x', '']) assert.equal(publishedPort({ MANA_PUBLISHED_PORT: value }), 8765);

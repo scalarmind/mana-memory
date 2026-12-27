@@ -1,11 +1,19 @@
 # Mana Memory in a container. The store lives in the volume at /data.
-FROM node:26-trixie-slim
+FROM node:26-trixie-slim@sha256:a74d637856659a6f5bb7e8e815a0c9c0be1901711ae0d0279c1e8a53e8d0c27e
 WORKDIR /app
 ENV NODE_ENV=production
 COPY package.json package-lock.json ./
-RUN npm ci --omit=dev --ignore-scripts && npm cache clean --force
+# ONNX Runtime ships many builds; Mana Memory uses the two files that stay.
+RUN npm ci --omit=dev --ignore-scripts && npm cache clean --force \
+  && find node_modules/onnxruntime-web/dist -type f ! -name ort.wasm.bundle.min.mjs ! -name ort-wasm-simd-threaded.wasm -delete
+# The model of the search by meaning (87 MB), from one pinned revision with its
+# SHA-256. Without a network here the image still builds, and the search uses words.
+COPY src/local/meaning-model.ts ./fetch/local/
+COPY src/model ./fetch/model
+RUN node -e "import('/app/fetch/local/meaning-model.ts').then((m)=>m.fetchModel('/app/models/'+m.BUILT_IN_MODEL.folder)).catch((e)=>{if(/not the expected/.test(e.message))throw e;console.error('The model was not fetched: '+e.message+' Later: mana meaning get')})" && rm -r fetch
 COPY src ./src
 COPY LICENSE.md README.md ./
+COPY licenses ./licenses
 RUN mkdir -p /data && chown node:node /data && chmod +x src/cli.ts && ln -s /app/src/cli.ts /usr/local/bin/mana
 USER node
 # Inside the container the server listens on every interface; compose.yaml

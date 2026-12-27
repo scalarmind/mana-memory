@@ -1,5 +1,5 @@
 import { sha256Hex } from './artifact-identity.ts';
-import { appendEvent } from '../storage/repository.ts';
+import { appendEvent, lockTenantLedger } from '../storage/repository.ts';
 import type { DatabaseClient } from '../storage/database.ts';
 
 export type KnowledgeCollection = {
@@ -37,6 +37,9 @@ export async function createCollection(input: {
   const parent = input.parentCollectionId ?? null;
   const id = collectionId(name, parent);
   return input.database.transaction(async (transaction) => {
+    // The read and the insert run under the ledger lock, so a second creator
+    // waits and then finds the row.
+    await lockTenantLedger(transaction);
     if (parent !== null) {
       const held = await transaction.query<{ collection_id: string }>(
         `SELECT collection_id FROM canon.collection
@@ -72,6 +75,7 @@ export async function addCollectionMember(input: {
 }): Promise<{ readonly added: boolean }> {
   if (!collectionIdPattern.test(input.collectionId)) throw new Error('The collection identifier is not valid.');
   return input.database.transaction(async (transaction) => {
+    await lockTenantLedger(transaction);
     const collection = await transaction.query<{ collection_id: string }>(
       'SELECT collection_id FROM canon.collection WHERE collection_id = $1 AND archived_seq IS NULL',
       [input.collectionId],

@@ -3,6 +3,7 @@ import type { DatabaseTransaction } from '../storage/database.ts';
 import type { DatabaseClient } from '../storage/database.ts';
 import type { BlobStore } from '../storage/blob-store.ts';
 import { captureArtifacts } from '../ingestion/capture.ts';
+import { holdsHiddenText } from '../security/content-checks.ts';
 import { sha256Hex } from './artifact-identity.ts';
 import { normalizeDocument } from './document.ts';
 import { isPublicSkillKey, PUBLIC_SKILL_KEY_RESERVED } from './public-skills.ts';
@@ -13,7 +14,7 @@ export const SKILL_MAXIMUM_BYTES = 1024 * 1024;
 export const SKILL_ROLES = ['reference', 'adaptation'] as const;
 export type SkillRole = typeof SKILL_ROLES[number];
 export const SKILL_STATIC_FINDINGS = [
-  'secret_like', 'instruction_override', 'remote_execution', 'destructive_command',
+  'secret_like', 'instruction_override', 'remote_execution', 'destructive_command', 'hidden_text',
 ] as const;
 export type SkillStaticFinding = typeof SKILL_STATIC_FINDINGS[number];
 
@@ -67,9 +68,17 @@ function safeText(value: string, name: string, maximum: number): string {
   return normalized;
 }
 
+const STORED_SKILL_KEY = /^[a-z0-9][a-z0-9/-]{0,159}$/u;
+
+// Whether a skill of the store can have this key. A read answers the same for a
+// key that cannot be one and for a skill that is absent.
+export function isStoredSkillKey(value: string): boolean {
+  return STORED_SKILL_KEY.test(value) && !isPublicSkillKey(value);
+}
+
 function skillKey(value: string): string {
   const normalized = value.trim().normalize('NFC');
-  if (!/^[a-z0-9][a-z0-9/-]{0,159}$/u.test(normalized)) {
+  if (!STORED_SKILL_KEY.test(normalized)) {
     throw new Error('The skill key is not valid.');
   }
   // Each write reads the current version by key first, so this refuses a
@@ -97,6 +106,7 @@ export function checkSkillText(text: string): readonly SkillStaticFinding[] {
     ['destructive_command', /\brm\s+-[a-z]*r[a-z]*f\b|\bgit\s+reset\s+--hard\b/iu],
   ];
   for (const [code, pattern] of rules) if (pattern.test(text)) findings.push(code);
+  if (holdsHiddenText(text)) findings.push('hidden_text');
   return findings;
 }
 
@@ -163,12 +173,13 @@ export async function listCurrentSkillVersions(
   }));
 }
 
-// When a governed skill last changed in this tenant, for the version notice
-// (FRONT-02 §7.2); null before any import.
-export async function latestSkillChangeAt(database: DatabaseClient): Promise<string | null> {
-  const result = await database.query<{ at: Date | string | null }>('SELECT max(created_at) AS at FROM canon.skill_version');
-  const at = result.rows[0]?.at ?? null;
-  return at === null ? null : at instanceof Date ? at.toISOString() : new Date(at).toISOString();
+// When one version was written. The caller authorizes the skill first.
+export async function skillVersionDate(database: DatabaseClient, skillVersionId: string): Promise<string | null> {
+  const result = await database.query<{ created_at: Date | string }>(
+    'SELECT created_at FROM canon.skill_version WHERE skill_version_id = $1', [skillVersionId],
+  );
+  const at = result.rows[0]?.created_at;
+  return at === undefined ? null : new Date(at).toISOString();
 }
 
 // Every stored content hash for one skill, newest first, so an import can
@@ -199,6 +210,10 @@ export async function recordGovernedSkill(input: {
   readonly license: string;
   readonly referenceArtifactId?: string;
   readonly changeSummary?: string;
+  // The current version that this write was made from, or null for a new key.
+  // Another version under the ledger lock refuses the write (SkillKeyRace).
+  // Absent, the write is not made from one, as an import is.
+  readonly priorVersionId?: string | null;
   // The files beside SKILL.md, by their path inside the bundle (Move 187).
   readonly parts?: readonly SkillPartFile[];
   readonly actorPrincipal: string;
@@ -216,7 +231,7 @@ export async function recordGovernedSkill(input: {
   const changeSummary = input.changeSummary === undefined ? null
     : safeText(input.changeSummary, 'skill change summary', 500);
   if ((input.role === 'reference') !== (input.referenceArtifactId === undefined)
-    || (input.role === 'adaptation') !== (changeSummary !== null)) {
+    || (input.role === 'adaptation' && changeSummary === null)) {
     throw new Error('The governed skill role is not valid.');
   }
   const parts = planSkillParts(input.parts ?? []);
@@ -226,9 +241,6 @@ export async function recordGovernedSkill(input: {
     try { return [new TextDecoder('utf-8', { fatal: true }).decode(file.bytes)]; } catch { return []; }
   });
   const staticFindings = [...new Set([text, ...partTexts].flatMap((item) => checkSkillText(item)))];
-  // The bytes go to the content-addressed store before the version names
-  // them; a part that did not change between versions is the same blob.
-  for (const file of input.parts ?? []) await input.blobStore.put(file.bytes);
   const contentSha256 = skillManifestDigest(sha256Hex(input.bytes), parts);
   const document = normalizeDocument({
     artifactId: 'pending', title: titleIn(text, input.fileName), body: text,
@@ -239,6 +251,8 @@ export async function recordGovernedSkill(input: {
   const outcome = (await captureArtifacts({
     database: input.database, blobStore: input.blobStore, connectionId: input.connectionId,
     actorPrincipal: input.actorPrincipal, actorAgent: input.actorAgent, now: input.now,
+    // A part that did not change between versions is the same file.
+    attachedFiles: (input.parts ?? []).map((file) => file.bytes),
     artifacts: [{
       nativeId: `${key}:${input.role}:${contentSha256}`,
       bytes: input.bytes, body: document.body,
@@ -260,6 +274,7 @@ export async function recordGovernedSkill(input: {
         skillKey: key, role: input.role, referenceArtifactId: input.referenceArtifactId ?? null,
         upstreamUrl, upstreamRevision, license, contentSha256, changeSummary,
         staticFindings, creatorPrincipal: input.actorPrincipal, parts,
+        ...(input.priorVersionId === undefined ? {} : { priorVersionId: input.priorVersionId }),
       },
     }],
   }))[0];
@@ -300,4 +315,23 @@ export async function readSkillParts(
   return result.rows.map((row) => ({
     path: row.path, partClass: row.part_class, contentSha256: row.content_sha256, byteLength: row.byte_length,
   }));
+}
+
+// The parts of several versions in one query, each in path order, for a list
+// that the caller has already authorized. A version without parts is absent.
+export async function readPartsOfSkills(
+  database: DatabaseClient,
+  skillVersionIds: readonly string[],
+): Promise<ReadonlyMap<string, readonly Pick<StoredSkillPart, 'path' | 'partClass'>[]>> {
+  const result = await database.query<{ skill_version_id: string; path: string; part_class: SkillPartClass }>(
+    `SELECT skill_version_id, path, part_class FROM canon.skill_part
+      WHERE skill_version_id = ANY($1::text[]) ORDER BY skill_version_id, path`, [[...skillVersionIds]],
+  );
+  const parts = new Map<string, { path: string; partClass: SkillPartClass }[]>();
+  for (const row of result.rows) {
+    const held = parts.get(row.skill_version_id) ?? [];
+    held.push({ path: row.path, partClass: row.part_class });
+    parts.set(row.skill_version_id, held);
+  }
+  return parts;
 }

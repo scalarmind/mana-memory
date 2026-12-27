@@ -2517,6 +2517,136 @@ ALTER TABLE canon.tenant_plan
 `,
 };
 
+export const skillRevisionReason: Migration = {
+  id: '094_skill_revision_reason',
+  // Issue #1409. A revision of a reference asks for a reason and dropped it;
+  // now its version keeps it, as an adaptation does. No row changes.
+  up: `
+ALTER TABLE canon.skill_version DROP CONSTRAINT skill_version_check1;
+ALTER TABLE canon.skill_version ADD CONSTRAINT skill_version_adaptation_summary
+  CHECK (role = 'reference' OR change_summary IS NOT NULL);
+`,
+};
+
+const APPEND_ONLY_UNTIL_ERASE = [
+  ['evidence_feedback_batch', 'evidence_feedback_batch_append_only'],
+  ['evidence_feedback_item', 'evidence_feedback_item_append_only'],
+  ['exposure_ledger', 'exposure_append_only'],
+  ['retrieval_feedback', 'retrieval_feedback_append_only'],
+  ['session_message', 'session_message_append_only'],
+  ['skill_part', 'skill_part_append_only'],
+  ['skill_version', 'skill_version_append_only'],
+] as const;
+
+export const planCanceled: Migration = {
+  id: '095_plan_canceled',
+  // A cancelled item keeps its plan to its period end and does not renew.
+  up: `
+ALTER TABLE canon.tenant_plan ADD COLUMN canceled boolean NOT NULL DEFAULT false;
+`,
+};
+
+export const tenantErasure: Migration = {
+  id: '096_tenant_erasure',
+  // Issue #1471. The erase of a closed tenant, 30 days after its closing. The
+  // closure row says when it started and ended, and which run holds it. A
+  // tenant that is open again has no erase, a started erase never opens
+  // again, and none starts before 30 days. The rows of seven append-only
+  // tables can be deleted for a tenant whose erase started, and for no other
+  // one. The ledger keeps its own rule.
+  up: `
+INSERT INTO canon.event_type(type)
+  VALUES ('tenant_reopened'), ('tenant_erase_started'), ('tenant_erased') ON CONFLICT DO NOTHING;
+ALTER TABLE canon.tenant_closure
+  ADD COLUMN erase_started_at timestamptz,
+  ADD COLUMN erase_lease_until timestamptz,
+  ADD COLUMN erased_at timestamptz,
+  ADD CONSTRAINT tenant_closure_open_not_erased CHECK (reopened_at IS NULL OR erase_started_at IS NULL),
+  ADD CONSTRAINT tenant_closure_erase_order CHECK (erased_at IS NULL OR erase_started_at IS NOT NULL),
+  ADD CONSTRAINT tenant_closure_erase_delay CHECK (erase_started_at IS NULL
+    OR (erase_started_at >= erase_after AND erase_after >= closed_at + interval '720 hours'));
+CREATE FUNCTION canon.reject_delete_before_erase() RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp
+AS $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM canon.tenant_closure closure
+      WHERE closure.tenant_id = OLD.tenant_id AND closure.erase_started_at IS NOT NULL
+        AND closure.erase_after <= clock_timestamp()) THEN
+    RETURN OLD;
+  END IF;
+  RAISE EXCEPTION 'This table is append-only.';
+END
+$$;
+${APPEND_ONLY_UNTIL_ERASE.map(([table, trigger]) => `DROP TRIGGER ${trigger} ON canon.${table};
+CREATE TRIGGER ${trigger} BEFORE UPDATE OR TRUNCATE ON canon.${table}
+FOR EACH STATEMENT EXECUTE FUNCTION canon.reject_event_mutation();
+CREATE TRIGGER ${trigger}_row BEFORE DELETE ON canon.${table}
+FOR EACH ROW EXECUTE FUNCTION canon.reject_delete_before_erase();
+`).join('')}`,
+};
+
+export const professionalPurchaseEvent: Migration = {
+  id: '097_professional_purchase',
+  // Before the checkout of Small, an organization says that it buys for work
+  // (src/account/professional-purchase.ts).
+  up: `
+INSERT INTO canon.event_type(type) VALUES ('professional_purchase_stated') ON CONFLICT DO NOTHING;
+`,
+};
+
+export const readLog: Migration = {
+  id: '098_read_log',
+  // Who was given a record (owner, 2026-12-26). One row for each call that
+  // gave out records (src/audit/read-log.ts). Operational data: no event
+  // records it and it is not rebuilt. `missed` is the number of calls of one
+  // process before this one that have no row.
+  up: `
+CREATE TABLE derived.read_log (
+  tenant_id text NOT NULL DEFAULT NULLIF(current_setting('app.tenant_id', true), '') CHECK (tenant_id <> ''),
+  grant_id text NOT NULL CHECK (grant_id <> ''),
+  tool text NOT NULL CHECK (tool ~ '^(mana|app)_[a-z_]{1,60}$'),
+  at timestamptz NOT NULL,
+  records bytea[] NOT NULL CHECK (cardinality(records) > 0),
+  missed integer NOT NULL DEFAULT 0 CHECK (missed >= 0)
+);
+CREATE INDEX read_log_tenant_at ON derived.read_log(tenant_id, at);
+ALTER TABLE derived.read_log ENABLE ROW LEVEL SECURITY;
+ALTER TABLE derived.read_log FORCE ROW LEVEL SECURITY;
+CREATE POLICY tenant_isolation ON derived.read_log FOR ALL
+  USING (tenant_id = current_setting('app.tenant_id', true))
+  WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
+`,
+};
+
+export const mcpTokenFirstUse: Migration = {
+  id: '099_mcp_token_first_use',
+  // Whether anybody ever presented an access token. A refresh whose answer was
+  // lost leaves a pair that nobody uses (refreshDecision). A token from before
+  // this column counts as used, because nobody wrote its use down.
+  up: `
+ALTER TABLE canon.mcp_token ADD COLUMN first_used_at timestamptz;
+UPDATE canon.mcp_token SET first_used_at = issued_at;
+`,
+};
+
+export const unaskedSavingEvent: Migration = {
+  id: '100_unasked_saving',
+  // An admin says whether agents store without being asked (src/account/unasked-saving.ts).
+  up: `
+INSERT INTO canon.event_type(type) VALUES ('unasked_saving_set') ON CONFLICT DO NOTHING;
+`,
+};
+
+export const mcpTokenGrantIndex: Migration = {
+  id: '101_mcp_token_grant',
+  // Each memory of a batch asks whether the token of its grant still lives
+  // (mintedGrantEnded, src/account/agent-tokens.ts), under the ledger lock.
+  up: `
+CREATE INDEX mcp_token_grant ON canon.mcp_token(grant_id);
+`,
+};
+
 export const CANONICAL_MIGRATIONS: readonly Migration[] = [
   canonicalFoundation,
   derivedSearch,
@@ -2609,4 +2739,12 @@ export const CANONICAL_MIGRATIONS: readonly Migration[] = [
   oauthUnusedClientPool,
   oauthCeremonyBound,
   paymentGrace,
+  skillRevisionReason,
+  planCanceled,
+  tenantErasure,
+  professionalPurchaseEvent,
+  readLog,
+  mcpTokenFirstUse,
+  unaskedSavingEvent,
+  mcpTokenGrantIndex,
 ];

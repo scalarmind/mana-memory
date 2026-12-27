@@ -10,12 +10,15 @@ import { readRetrievalBounds } from './config/bounds.ts';
 import { MEMORY_TYPES, runAdminCommand, type AdminRequest, type AdminResults, type ExportView, type MemoryType } from './local/admin-commands.ts';
 import { requestAdminSocket } from './local/admin-socket.ts';
 import { CONTAINER_EXPORT_HINT, settleExports } from './local/export-folder.ts';
+import { meaningIsAbsent, settleMeaning, wakeMeaning, type MeaningView } from './local/meaning.ts';
+import { fetchModel, findModel, modelFolders } from './local/meaning-model.ts';
 import { forgetJudgeToken, JUDGE_TOKEN_VARIABLE, SENT, storeJudgeToken, type JudgeView } from './local/judge.ts';
 import { readAnswer, readHidden } from './local/prompt.ts';
 import { agentName, newAgentToken, readAgents, tokenSha256, tokenVariable } from './local/agents.ts';
 import {
   assertPort, installService, realServiceHost, serviceOf, serviceStatus, serviceUrl, uninstallService, type ServiceHost,
 } from './local/service.ts';
+import { backUpStore, copyStore, putStoreBack, restoreStore } from './local/store-copy.ts';
 import { explainStoreFailure } from './local/store-version.ts';
 import { connectCommands, connectHttpCommands, connectedPrompt, shellWord } from './mcp/connect-prompt.ts';
 import { LOCAL_HTTP_PORT, publishedPort, startLocalHttpServer } from './mcp/local-http.ts';
@@ -27,6 +30,8 @@ import { LOCAL_PERSON } from './application.ts';
 const USAGE = `Mana Memory: a memory store for your AI agents, on your machine.
 
 Usage: mana <command> [options]
+In these texts, mana is: node <your clone>/src/cli.ts
+With Docker, it is: docker compose exec mana mana
 
   init                         Create the store.
   agent add <name>             Give an agent access; prints its token once
@@ -49,9 +54,16 @@ Usage: mana <command> [options]
   judge on | off | status      Turn judged search on or off, or show it.
   judge test                   Ask TypeSafe one fixed question to test the token.
   judge forget                 Delete the stored token and turn judged search off.
+  meaning on | off | status    Turn search by meaning on or off, or show it.
+  meaning get                  Fetch the model of the search by meaning, when it is not here or damaged.
   settings                     Print a link to the settings page of the running server.
   prompt                       Print the prompt to paste into a connected agent.
   verify                       Check every event of the store's ledger.
+  store copy                   Copy the store before an upgrade.
+  store back                   Put that copy back, to go back to the earlier version.
+  store backup <file>          Write the whole store as one file. Stop the server first.
+  store restore <file>         Put that store in place; the store that is there moves aside.
+                               (With Docker, the README has the commands of these two.)
 
 The store is in --state, or MANA_STATE, or ~/.mana-memory. An empty MANA_STATE counts as unset.`;
 
@@ -61,7 +73,8 @@ function optionValue(args: readonly string[], name: string): string | undefined 
   const index = args.indexOf(name);
   if (index === -1) return undefined;
   const value = args[index + 1];
-  if (value === undefined || value.startsWith('--')) throw new Error(`The ${name} option needs a value.`);
+  // An option follows, not a value. A note of Obsidian starts with a line of dashes, and that is a value.
+  if (value === undefined || /^--[a-z]/u.test(value)) throw new Error(`The ${name} option needs a value.`);
   return value;
 }
 
@@ -89,7 +102,7 @@ function words(args: readonly string[]): readonly string[] {
 }
 
 function firstLine(text: string): string {
-  const line = text.trim().split('\n')[0]?.trim() ?? '';
+  const line = text.split('\n').find((one) => /[\p{L}\p{N}]/u.test(one))?.trim() ?? '';
   return line.length <= 80 ? line : `${line.slice(0, 79).trimEnd()}…`;
 }
 
@@ -125,7 +138,21 @@ async function storeCommand<R extends AdminRequest>(stateDirectory: string, requ
     return await runAdminCommand(stateDirectory, request);
   } finally {
     await settleExports();
+    // A lone command gives a new memory its vector; a large rest waits for the server.
+    await settleMeaning(request.verb === 'remember' || request.verb === 'meaning-on' ? 5_000 : 0);
   }
+}
+
+// A client ends stdin and then sends a signal, so a stop can be asked for more
+// than once. It runs one time: a second close of the store returns at once, and
+// the exit behind it would cut the first one and leave the lock file.
+function once(action: () => void): () => void {
+  let asked = false;
+  return () => {
+    if (asked) return;
+    asked = true;
+    action();
+  };
 }
 
 // The export folder in a few lines, and whether its last export is good.
@@ -145,6 +172,20 @@ function showExport(view: ExportView, output: Output, inContainer: boolean): num
   }
   if (status?.problem === undefined) return 0;
   output.error(`problem: ${status.problem}`);
+  return 1;
+}
+
+const ABSENT = 'Search finds words only: the model of the search by meaning is not here (87 MB, one time, from huggingface.co). Next: mana meaning get';
+
+function showMeaning(view: MeaningView, output: Output): number {
+  output.log(`search by meaning: ${view.state !== 'no-model' ? view.state : view.problem === undefined ? 'off, the model is not here. Next: mana meaning get' : 'off'}`);
+  if (view.model !== null) {
+    output.log(`model: ${view.model}`);
+    output.log(`memories ready: ${view.ready} of ${view.memories}`);
+    if (view.unread !== undefined) output.log(`not read by the model, found by their words: ${view.unread}. To try them again now: mana meaning on`);
+  }
+  if (view.problem === undefined) return 0;
+  output.error(`problem: ${view.problem}`);
   return 1;
 }
 
@@ -190,8 +231,11 @@ export async function main(
       const url = running !== undefined ? serviceUrl(running.host, running.port)
         : environment['MANA_IN_CONTAINER'] === '1' ? serviceUrl('127.0.0.1', publishedPort(environment))
         : transport === 'http' ? serviceUrl('127.0.0.1', portOf(args, environment)) : undefined;
+      const paths = await assertPrivateStateDirectory(stateDirectory);
+      const absent = await meaningIsAbsent(paths.root, environment).catch(() => false);
       await storeCommand(stateDirectory, { verb: 'agent-add', name: held, tokenSha256: tokenSha256(token) });
       output.log(`Agent ${held} added.`);
+      if (absent) output.log(ABSENT);
       if (url !== undefined) {
         output.log('Token (shown once), as the line for your shell profile:');
         output.log(`  export ${tokenVariable(held)}=${token}`);
@@ -229,9 +273,22 @@ export async function main(
       const held = agentName(required(args, '--agent'));
       const agent = (await readAgents(paths.root)).find((entry) => entry.name === held);
       if (agent === undefined) throw new Error(`No agent is named ${held}. Run: mana agent add ${held}`);
-      startManaMcpServer({
+      const handle = startManaMcpServer({
         stateDirectory, grantId: agent.grantId, principalId: LOCAL_PERSON, actingAgent: agent.actingAgent,
       }, { bounds: readRetrievalBounds(environment) });
+      // A stdio process is one session: its model starts with it.
+      void wakeMeaning(paths.root).catch(() => undefined);
+      // The session ends with its client, also with one that crashed. Else this
+      // process would hold the store, and no later session could open it.
+      const stop = once(() => {
+        setTimeout(() => process.exit(1), 10_000).unref();
+        void settleExports().then(async () => settleMeaning()).then(async () => handle.close())
+          .then(() => process.exit(0), () => process.exit(1));
+      });
+      process.stdin.once('end', stop);
+      // `on`, not `once`: without a listener, a second signal ends the process at once.
+      process.on('SIGINT', stop);
+      process.on('SIGTERM', stop);
       return 0;
     }
     if (command === 'serve') {
@@ -240,10 +297,10 @@ export async function main(
       const port = portOf(args, environment);
       const host = optionValue(args, '--host') ?? environment['MANA_HOST'] ?? '127.0.0.1';
       const handle = await startLocalHttpServer({ stateDirectory, host, port, bounds: readRetrievalBounds(environment) });
-      output.log(`Mana Memory MCP is listening on ${host}:${handle.port}/mcp.`);
-      const stop = (): void => { void handle.close().then(() => process.exit(0)); };
+      const stop = once(() => { void handle.close().then(() => process.exit(0)); });
       process.once('SIGINT', stop);
       process.once('SIGTERM', stop);
+      output.log(`Mana Memory MCP is listening on ${host}:${handle.port}/mcp.`);
       return 0;
     }
     if (command === 'service' && sub === 'install') {
@@ -291,10 +348,11 @@ export async function main(
     }
     if (command === 'search' && sub !== undefined) {
       const query = words(args).slice(1).join(' ');
-      const { results, judgment } = await storeCommand(stateDirectory, { verb: 'search', query });
+      const { results, judgment, late } = await storeCommand(stateDirectory, { verb: 'search', query });
       output.log(JSON.stringify(results, null, 2));
       // Beside the results, so a program still reads one JSON list.
       output.error(judgment);
+      if (late !== undefined) output.error(late);
       return 0;
     }
     if (command === 'memory' && sub === 'list') {
@@ -347,6 +405,20 @@ export async function main(
         return tested.works ? 0 : 1;
       }
     }
+    if (command === 'meaning') {
+      if (sub === 'get') {
+        const { root } = await assertPrivateStateDirectory(stateDirectory);
+        const { folder, damaged } = await findModel(root, true);
+        if (folder === undefined) {
+          if (damaged !== undefined) output.log(`The model file ${damaged} is damaged. It is replaced.`);
+          output.log('Fetching the model from huggingface.co (87 MB). Nothing of your store is sent.');
+          await fetchModel(modelFolders(root)[1] as string);
+        }
+        return showMeaning(await storeCommand(stateDirectory, { verb: 'meaning-on' }), output);
+      }
+      if (sub === 'on' || sub === 'off') return showMeaning(await storeCommand(stateDirectory, { verb: `meaning-${sub}` }), output);
+      if (sub === undefined || sub === 'status') return showMeaning(await storeCommand(stateDirectory, { verb: 'meaning-status' }), output);
+    }
     if (command === 'settings') {
       const { url } = await storeCommand(stateDirectory, { verb: 'settings-link' });
       output.log(url);
@@ -361,6 +433,36 @@ export async function main(
       }
       output.error(`The ledger is broken at event ${walked.brokenAt} (${walked.rule}).`);
       return 1;
+    }
+    if (command === 'store' && (sub === 'copy' || sub === 'back')) {
+      const { ok, lines } = await (sub === 'copy' ? copyStore : putStoreBack)(stateDirectory);
+      for (const line of lines) (ok ? output.log : output.error)(line);
+      return ok ? 0 : 1;
+    }
+    if (command === 'store' && (sub === 'backup' || sub === 'restore')) {
+      try {
+        if (words(args).length > 3) throw new Error('Name one file. A name with a space needs quotes.');
+        if (name === undefined && (sub === 'backup' ? process.stdout : process.stdin).isTTY) throw new Error(`Name a file: mana store ${sub} <file>`);
+        if (sub === 'restore') {
+          for (const line of await restoreStore(stateDirectory, name)) output.log(line);
+          return 0;
+        }
+        // A file in the container of "docker compose run --rm" goes away with it.
+        if (name !== undefined && environment['MANA_IN_CONTAINER'] === '1') throw new Error('The file would stay in the container. "Back up and restore" in the README has the commands for Docker.');
+        const path = await backUpStore(stateDirectory, name);
+        // Standard output can be the backup, so every word goes to the other one.
+        output.error(path === undefined ? 'The whole store is written.' : `The backup is complete: ${path}`);
+        return 0;
+      } catch (failure) {
+        output.error(sub === 'restore' ? 'Nothing was put back. The store is as it was.'
+          : `No backup was made. ${name === undefined ? 'Do not keep the file of this command.' : 'An earlier file with this name is as it was.'}`);
+        // A machine that has no store yet is a good place for a restore, so the reason is not that.
+        if (sub === 'restore' && !await exists(stateDirectory)) {
+          output.error(failure instanceof Error ? failure.message : 'The restore failed with an unknown error.');
+          return 1;
+        }
+        throw failure;
+      }
     }
     if (command === 'prompt') {
       output.log(connectedPrompt());

@@ -18,6 +18,7 @@
 import { applyContextDelta } from '../context/delta.ts';
 import { rebuildContextProjection } from '../context/projection.ts';
 import { writeOperatorLine } from '../mcp/log.ts';
+import type { CleanupDatabase } from '../storage/blob-cleanup.ts';
 import type { DatabaseClient, DatabaseTransaction } from '../storage/database.ts';
 import { lockTenantLedger, sessionTenant } from '../storage/repository.ts';
 import { CLOSURE_LIMITS, laterClosure, type ClosureLimits } from './projection-closure.ts';
@@ -508,7 +509,7 @@ export async function updateProjection(input: SettleInput): Promise<ProjectionUp
   return settleProjection(refreshed, input);
 }
 
-export type DeltaDatabase = DatabaseClient & TransactionalDatabase;
+export type DeltaDatabase = DatabaseClient & CleanupDatabase;
 
 // The fallbacks of an update in a canonical transaction that leave the
 // earlier rows until the rebuild after the commit (design W.6, case 1).
@@ -545,6 +546,8 @@ export async function writeWithProjectionDelta<T>(input: SettleInput & {
         return result;
       });
     },
+    // It changes no record, so it needs no update and is not the one above.
+    cleanupTransaction: async (callback) => database.transaction(callback),
   });
   if (outcome === undefined) return { value, update: null };
   if (outcome.outcome === 'fallback' && AFTER_COMMIT_REASONS.has(outcome.reason)) {

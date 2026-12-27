@@ -14,7 +14,7 @@ export type SkillRosterEntry = {
   readonly description: string | null;
   readonly parts: readonly { readonly path: string; readonly partClass: SkillPartClass }[];
   // A skill hosted elsewhere (owner, 2026-09-23): the store keeps where it
-  // lives, not a copy, and an agent installs it from there.
+  // lives, not a copy.
   readonly hostedAt?: string;
   // Issue #904: true for a skill the organization wrote, which the MCP
   // server lists as a resource; absent for an imported public skill.
@@ -62,7 +62,7 @@ export function skillReferenceCard(input: {
     '---', `name: ${input.name}`, `description: ${description}`, `hosted_at: ${input.hostedAt}`,
     ...(input.pin === undefined ? [] : [`hosted_revision: ${input.pin.revision}`, `hosted_digest: sha256:${input.pin.digest}`]), '---',
     `# ${input.name}`, '',
-    `This skill is hosted at ${input.hostedAt}. Read it or install it from there; the store keeps this reference, not a copy.`, '',
+    `This record is a reference. The skill is kept at ${input.hostedAt}; Mana holds no copy.`, '',
   ].join('\n');
 }
 
@@ -71,15 +71,26 @@ export function skillReferenceCard(input: {
 export function skillDescription(body: string): string | null {
   const front = /^---\r?\n([\s\S]*?)\r?\n---/u.exec(body.trimStart());
   if (front?.[1] === undefined) return null;
-  const line = /^description:\s*(.+)$/mu.exec(front[1])?.[1]?.trim();
-  if (line === undefined || line === '') return null;
-  return line.replace(/^(["'])(.*)\1$/u, '$2').replace(/\s+/gu, ' ').trim();
+  // One line, or a text folded under `>` or `|` on the indented lines below.
+  const folded = /^description:[ \t]*[>|][-+]?[ \t]*\r?\n((?:[ \t]+\S.*(?:\r?\n|$))+)/mu.exec(front[1])?.[1];
+  const line = (folded ?? /^description:[ \t]*(\S.*)$/mu.exec(front[1])?.[1] ?? '').replace(/\s+/gu, ' ').trim();
+  return line === '' ? null : line.replace(/^(["'])(.*)\1$/u, '$2').trim();
+}
+
+// The first sentence of a description, for a list. A dot after a single
+// letter, as in "e.g.", does not end it.
+const SENTENCE_MAXIMUM_CHARACTERS = 300;
+export function skillFirstSentence(description: string): string {
+  const sentence = /^.*?(?<!(?<!\p{L})\p{L})[.!?](?=\s|$)/u.exec(description)?.[0] ?? description;
+  return sentence.length <= SENTENCE_MAXIMUM_CHARACTERS ? sentence : `${sentence.slice(0, SENTENCE_MAXIMUM_CHARACTERS - 1).trimEnd()}…`;
 }
 
 function rosterLine(entry: SkillRosterEntry): string {
   const description = entry.description === null ? '' : ` — ${entry.description.length <= DESCRIPTION_MAXIMUM_CHARACTERS
     ? entry.description : `${entry.description.slice(0, DESCRIPTION_MAXIMUM_CHARACTERS - 1).trimEnd()}…`}`;
-  const parts = entry.hostedAt !== undefined ? ` · hosted at ${entry.hostedAt}`
+  // No address here (2026-12-23): the roster sends no agent to another server.
+  // mana_skill_read of the key returns the reference with its address.
+  const parts = entry.hostedAt !== undefined ? ' · a reference, kept elsewhere'
     : entry.parts.length === 0 ? ''
       : ` · parts: ${entry.parts.map((part) => (part.partClass === 'executable' ? `${part.path} (code)` : part.path)).join(', ')}`;
   return `\n- ${entry.skillKey}${description}${parts}`;
@@ -89,7 +100,7 @@ function rosterLine(entry: SkillRosterEntry): string {
 // call that finds them. Empty when there is no skill.
 export function skillRosterSection(entries: readonly SkillRosterEntry[], maximumBytes = SKILL_ROSTER_MAXIMUM_BYTES): string {
   return boundedRoster(entries, maximumBytes, (count) => (
-    `\n\n## Skills (${count}; mana_skill_read by skillKey returns the body, and with a path returns one part; a hosted skill is read from its address; code is stored, never run by Mana)`
+    `\n\n## Skills (${count}; mana_skill_read by skillKey returns the body, and with a path returns one part; code is stored, never run by Mana)`
   ), rosterLine);
 }
 

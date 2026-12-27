@@ -8,6 +8,8 @@
 // authorization. Authorization stays where it is, on each write, under the
 // caller's own grant; nothing here widens what a person may store.
 
+import { isStoreFull, isStoreTimeout, storeErrorCode, TRANSIENT_STORE_CODE } from '../storage/database.ts';
+
 export type BatchEntry = {
   readonly interactionId: string;
   readonly memoryKey?: string | undefined;
@@ -84,10 +86,26 @@ export function batchRefusal(entries: readonly { readonly text: string }[], boun
 
 // One short phrase naming why one entry was not written, for the result. It
 // carries our own words, never the entry's text and never a person's, and it is
-// cut to a length a hundred of them can share inside the response cap.
+// cut to a length a hundred of them can share inside the response cap. An error
+// with the code of the store has a text that is not ours, so its code chooses the
+// words.
 export const BATCH_REASON_MAXIMUM = 160;
 
 export function batchReason(error: unknown): string {
+  const code = storeErrorCode(error);
+  if (code !== null) {
+    if (isStoreFull(code)) return 'The disk of the store is full. A retry does not help before the person who runs this Mana frees some space.';
+    if (isStoreTimeout(error)) return 'The store did not answer in time. Try again.';
+    if (code === '23505') return 'Another call wrote at the same moment. A retry can help.';
+    if (TRANSIENT_STORE_CODE.test(code)) return 'The store was busy or could not be reached. A retry can help.';
+    return 'Mana met an unexpected error. A retry is not likely to help.';
+  }
   const message = error instanceof Error ? error.message : String(error);
   return message.replace(/\s+/gu, ' ').trim().slice(0, BATCH_REASON_MAXIMUM);
+}
+
+// The same for the line of the operator, which names the code.
+export function batchCause(error: unknown): string {
+  const code = storeErrorCode(error);
+  return code === null ? batchReason(error) : `code=${code}`;
 }

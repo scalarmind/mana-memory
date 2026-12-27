@@ -9,7 +9,7 @@ Report it privately through GitHub private vulnerability reporting:
 2. Select **Report a vulnerability**.
 3. Describe the problem, the version, and the steps that show it.
 
-The direct address is <https://github.com/mathieubrglt/mana-memory/security/advisories/new>.
+The direct address is <https://github.com/scalarmind/mana-memory/security/advisories/new>.
 
 We reply in the advisory.
 We publish a fix and an advisory when the fix is ready.

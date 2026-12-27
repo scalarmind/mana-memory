@@ -5,6 +5,7 @@ import { buildAuthorizationPredicate } from '../authorization/predicate.ts';
 import type { RequesterVector } from '../authorization/types.ts';
 import { authorizationFacts, type AuthorizationFacts } from '../authorization/evaluation.ts';
 import type { DatabaseClient, DatabaseHandle } from '../storage/database.ts';
+import { shownTitle } from '../security/content-checks.ts';
 import { SUMMARY_PROMPT_VERSION } from '../resolution/summary.ts';
 import { prepareLexicalQuery } from './query.ts';
 import { searchExcerpt } from './excerpt.ts';
@@ -110,6 +111,22 @@ export async function activeGenerationId(database: DatabaseClient): Promise<stri
   return result.rows[0]?.generation_id ?? null;
 }
 
+// Only the current version of a skill is a search candidate, as only the
+// active revision of a memory is one. It reads the artifact alias `a` and the
+// connection alias `s` of a candidate query. The skill table names no current
+// version: the newest version of the key and role is current, as in
+// readCurrentSkillVersion. Versions can share one body artifact (only a part
+// changed, or an old text came back), so the condition compares artifacts,
+// not versions. An exact read does not use it, so an old version stays
+// readable by its artifact id.
+export const CURRENT_SKILL_SQL = `(s.source_type <> 'skill' OR a.artifact_id = COALESCE((
+      SELECT newest.artifact_id FROM canon.skill_version held
+      JOIN canon.skill_version newest ON newest.tenant_id = held.tenant_id
+        AND newest.skill_key = held.skill_key AND newest.role = held.role
+      WHERE held.artifact_id = a.artifact_id
+      ORDER BY newest.created_seq DESC LIMIT 1
+    ), a.artifact_id))`;
+
 export function candidateQuery(
   requester: RequesterVector,
   context: PredicateContext,
@@ -169,6 +186,7 @@ WITH authorized_candidates AS MATERIALIZED (
       memory.state = 'active' AND memory.valid_from <= $3::timestamptz
       AND (memory.valid_until IS NULL OR memory.valid_until > $3::timestamptz)
     ))
+    AND ${CURRENT_SKILL_SQL}
 )${scopeCte},
 summary_candidates AS MATERIALIZED (
   SELECT scoped.*, ${includeSummary ? 'summary.search_vector' : 'NULL::tsvector'} AS summary_search_vector
@@ -458,7 +476,7 @@ async function searchInTransaction(input: SearchInput, ownTransaction: boolean):
     results.push({
       artifactId: row.artifact_id,
       documentId: row.document_id,
-      title: row.title,
+      title: shownTitle(row.title),
       excerpt: searchExcerpt(row.body, query),
       sourceUrl: row.source_url,
       contentKind: row.content_kind ?? (row.source_type === 'web' ? 'web_page' : 'x_post'),

@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomUUID } from 'node:crypto';
-import { link, open, readFile, stat, unlink, type FileHandle } from 'node:fs/promises';
+import { link, open, readFile, stat, statfs, unlink, type FileHandle } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { setTimeout as wait } from 'node:timers/promises';
 import { CANONICAL_MIGRATIONS, type Migration } from './migrations.ts';
@@ -48,6 +48,20 @@ export function isStoreTimeout(error: unknown): boolean {
   const code = typeof error === 'object' && error !== null ? (error as { code?: unknown }).code : undefined;
   return typeof code === 'string' && STORE_TIMEOUT_SQLSTATES.has(code);
 }
+
+// The code of an error that the database, the network or the disk raised: a
+// SQLSTATE such as 53300, or a Node code such as ECONNRESET. The text of such an
+// error is not ours and can name a path, a table or a value.
+export function storeErrorCode(error: unknown): string | null {
+  const code = typeof error === 'object' && error !== null ? (error as { code?: unknown }).code : undefined;
+  return typeof code === 'string' && /^(?:[0-9A-Z]{5}|E[A-Z0-9_]{2,39})$/u.test(code) ? code : null;
+}
+
+export const isStoreFull = (code: string | null): boolean => code === '53100' || code === 'ENOSPC' || code === 'EDQUOT';
+
+// A connection, rollback, resource or shutdown SQLSTATE (classes 08, 40, 53 and
+// 57P01 to 57P03) or a dropped connection: a retry can help.
+export const TRANSIENT_STORE_CODE = /^(?:08[0-9A-Z]{3}|40[0-9A-Z]{3}|53[0-9A-Z]{3}|57P0[1-3]|ECONNRESET|ECONNREFUSED|ETIMEDOUT|EPIPE|EAI_AGAIN)$/u;
 
 // A store timeout that ended a call after a transaction of that call
 // appended a ledger event and committed. Canonical data of the call is
@@ -482,13 +496,41 @@ async function releaseStateLock(lock: StateLock): Promise<void> {
   await lock.live?.close();
 }
 
+// Runs an action while no process can open a PGlite store, this one included:
+// it holds the lock of the store and does not open it. The action may copy or
+// move the folder of the store.
+export async function withStoreLocked<T>(target: string, action: () => Promise<T>): Promise<T> {
+  const lock = await acquireStateLock(resolve(target));
+  try {
+    return await action();
+  } finally {
+    await releaseStateLock(lock);
+  }
+}
+
+// PGlite needs a new file of 16 MB for its log from time to time. When the disk
+// has no room for it, PostgreSQL ends its process. PGlite has no process to end:
+// it keeps the lock of the log, and its next statement waits for that lock
+// without end, with the whole server (measured with PGlite 0.6.2, 2026-12-26).
+// So a transaction that writes is refused while there is still room.
+const ROOM_TO_WRITE = 64 * 1_024 * 1_024;
+
+async function assertRoomToWrite(folder: string): Promise<void> {
+  // A file system that does not say its size is not judged.
+  const disk = await statfs(folder).catch(() => undefined);
+  if (disk === undefined || disk.blocks === 0 || disk.bavail * disk.bsize >= ROOM_TO_WRITE) return;
+  throw Object.assign(new Error('The disk of the store has less than 64 MB left. Free some space, then try again.'), { code: 'ENOSPC' });
+}
+
 // PGlite opens each transaction with a bare BEGIN and takes no options, so
 // its handle sets the snapshot mode as the first statement inside. PGlite has
 // one connection, so the isolation level changes nothing there; read-only
 // still refuses a write. The local statement timeout is set the same way;
 // PGlite runs no timer, so it records the setting and ends no statement.
-function withTransactionOptions(database: PGliteDatabase): PGliteDatabase {
+function withTransactionOptions(database: PGliteDatabase, folder?: string): PGliteDatabase {
   const transaction = database.transaction.bind(database);
+  // The look at the disk keeps the order in which the transactions were asked.
+  let looked: Promise<void> = Promise.resolve();
   Object.defineProperty(database, 'transaction', {
     configurable: true,
     value: async <T>(
@@ -497,6 +539,11 @@ function withTransactionOptions(database: PGliteDatabase): PGliteDatabase {
     ): Promise<T> => {
       const timeout = localStatementTimeout(options);
       let held: object | undefined;
+      if (folder !== undefined && options?.snapshot !== true) {
+        const room = looked.then(() => assertRoomToWrite(folder));
+        looked = room.catch(() => undefined);
+        await room;
+      }
       await prepareCommitCheck();
       const value = await transaction(async (inner) => {
         held = inner;
@@ -555,7 +602,7 @@ async function openDatabaseDirect(target: string, tenantId: string): Promise<Dat
   }
   const database = soleOwner(withTransactionOptions(new PGlite(target, {
     extensions: { vector }, ...(loadDataDir === undefined ? {} : { loadDataDir }),
-  })));
+  }), target));
   try {
     await database.waitReady;
     // The session tenant feeds the fail-closed tenant_id column default.

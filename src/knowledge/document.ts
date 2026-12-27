@@ -1,4 +1,5 @@
 import { sha256Hex } from './artifact-identity.ts';
+import { cleanTitle } from '../security/content-checks.ts';
 
 export type CanonicalDocument = {
   readonly documentId: string;
@@ -41,7 +42,7 @@ export function normalizeDocument(input: Omit<CanonicalDocument, 'documentId' | 
   readonly links?: readonly string[];
 }): CanonicalDocument {
   const body = normalizedLineEndings(input.body);
-  const title = normalizedLineEndings(input.title?.trim() || firstLineTitle(body) || 'Untitled X post');
+  const title = cleanTitle(input.title ?? '') || cleanTitle(firstLineTitle(body)) || 'Untitled X post';
   const links = [...new Set((input.links ?? []).map((link) => link.trim()).filter((link) => link !== ''))].sort();
   return {
     documentId: `doc_${sha256Hex(`akh:document:v1:${input.artifactId}`).slice(0, 40)}`,

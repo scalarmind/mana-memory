@@ -12,6 +12,8 @@ export type LocalSettings = {
   readonly exportFolder?: string;
   // Judged search, on only when the person turned it on.
   readonly judge?: 'typesafe';
+  // Search by meaning, off only when the person turned it off.
+  readonly meaning?: 'off';
 };
 
 const SETTINGS_FILE = 'settings.json';
@@ -21,7 +23,8 @@ function validSettings(value: unknown): value is LocalSettings {
   const held = value as Record<string, unknown>;
   return (held['storeId'] === undefined || (typeof held['storeId'] === 'string' && /^[0-9a-f]{32}$/u.test(held['storeId'])))
     && (held['exportFolder'] === undefined || (typeof held['exportFolder'] === 'string' && held['exportFolder'].startsWith('/')))
-    && (held['judge'] === undefined || held['judge'] === 'typesafe');
+    && (held['judge'] === undefined || held['judge'] === 'typesafe')
+    && (held['meaning'] === undefined || held['meaning'] === 'off');
 }
 
 export async function readSettings(stateRoot: string): Promise<LocalSettings> {

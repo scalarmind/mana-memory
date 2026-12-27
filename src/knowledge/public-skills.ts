@@ -1,8 +1,10 @@
-// The public skills of Mana (#1000), the same for every organization. They
-// are code, not tenant data: scripts/publish-skills.mjs copies them from
-// .claude/skills into public-skills.json, so each runtime that loads src/
+// The skills of Mana (#1000), the same for every organization, for each
+// signed-in person and connected agent. Their text is on no public page
+// (owner, 2026-12-25); "public" in a name here means "of no organization". They
+// are code, not tenant data: scripts/publish-skills.mjs writes them from
+// .claude/skills into public-skills.json, without the parts that change a
+// person's machine (servedText there), so each runtime that loads src/
 // holds the bytes, and only a reviewed change of the repository changes them.
-// The docs MCP serves the same skills with the same versions, with no sign-in.
 //
 // A version is the digest of the skill's manifest (skill-archive.ts). This
 // module reads only. Nothing here runs a file, and Mana Memory ships an empty
@@ -25,7 +27,7 @@ const PREFIX = 'mana-library';
 export const PUBLIC_SKILL_KEY_RESERVED = 'A skill key cannot start with mana-library, which names the public skills of Mana.';
 const UNKNOWN = 'No public skill of Mana has this key.';
 export const PUBLIC_SKILL_NO_PART = 'The public skill has no part at this path.';
-const CODE_NOTICE = 'Stored code. Mana never runs it. Read it before you run it, and run it only when the person asks.';
+const CODE_NOTICE = 'Stored code, for reading. Mana never runs it, and it needs the person\u2019s own request before any use.';
 
 // The public skill whose name is nearest to the last part of a key, or null
 // when none is near: the same name, or a name with a few wrong letters.
@@ -64,12 +66,48 @@ export function skillUnavailable(skillKey: string): string {
 // Every refusal that skillUnavailable gives.
 export const SKILL_UNAVAILABLE: readonly string[] = [skillUnavailable(''), ...SKILLS.map(({ name }) => publicHint(`${PREFIX}/${name}`))];
 
-// The line of the standing instructions that names the public skills. It has a
-// heading of its own: an agent installs what the Skills section lists, and it
-// reads a public skill when a task needs it.
-export function publicSkillsSection(): string {
-  if (SKILLS.length === 0) return '';
-  return `\n\n## Mana library (public skills; mana_skill_read by skillKey returns one, mana_library_list says what each does)\n${SKILLS.map(({ name }) => `${PREFIX}/${name}`).join(', ')}`;
+// The names of the public skills, for a chat client and every other client that
+// gets the stored knowledge only (owner, 2026-11-13). It has a heading of its own: the Skills section lists what the organization holds, and
+// an agent reads a public skill when a task needs it. The prefix stands once,
+// and the names that do not fit in the bound are counted, so a new skill never
+// passes it.
+export const PUBLIC_SKILLS_SECTION_BYTES = 400;
+export function publicSkillsSection(names: readonly string[] = SKILLS.map(({ name }) => name)): string {
+  if (names.length === 0) return '';
+  const heading = `\n\n## Mana library (public skills; mana_skill_read with skillKey ${PREFIX}/<name> returns one, mana_library_list says what each does)\n`;
+  for (let shown = names.length; ; shown -= 1) {
+    const more = shown === names.length ? '' : `, and ${names.length - shown} more in mana_library_list`;
+    const section = `${heading}${names.slice(0, shown).join(', ')}${more}`;
+    if (shown <= 1 || Buffer.byteLength(section) <= PUBLIC_SKILLS_SECTION_BYTES) return section;
+  }
+}
+
+// When to read each public skill, for a local coding agent, in the order of the
+// jobs that people ask for most. In a test of 26 December 2026 an agent read the
+// right skill in 33 of 40 runs with these words, and in 25 of 80 with the names
+// alone. The section stands before the records, so that a client which cuts the
+// text still shows it: with ten more settings the names alone gave 7 of 40.
+// Each byte is one that a record cannot use, so the section has a bound of its
+// own, and tests/public-skills.test.ts holds that each skill has its words.
+export const PUBLIC_SKILLS_WHEN_BYTES = 800;
+const WHEN: Readonly<Record<string, string>> = {
+  'sales-call-prep': 'prepare a customer call or meeting',
+  'weekly-report': 'notes and numbers into an update for a manager',
+  'decision-log': 'keep a decision with its reason, or ask if one exists before a change',
+  'customer-feedback': 'file customer requests, or count the most wanted',
+  'support-answer': 'reply to a ticket or complaint',
+  'mana-meeting-actions': 'keep the actions of a team meeting',
+  'chat-history': 'go through old AI chats, or find one',
+  'token-burn': 'use what is left of an AI plan before its reset',
+  'mana-deepsearch': 'all that Mana holds on one subject',
+  'mana-learning': 'keep a lesson',
+  'mana-assistant': 'open next steps and team settings',
+  mana: 'other work with Mana',
+};
+export function publicSkillsWhenSection(): string {
+  const jobs = Object.entries(WHEN).filter(([name]) => SKILLS.some((skill) => skill.name === name));
+  if (jobs.length === 0) return '';
+  return `## Mana library: when a request is one of these jobs, first read its skill with mana_skill_read (skillKey ${PREFIX}/<name>), then do the job\n${jobs.map(([name, job]) => `${name}: ${job}`).join('; ')}`;
 }
 
 // A public skill that does not exist, with the nearest one when a name is near.

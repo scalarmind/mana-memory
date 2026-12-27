@@ -1,5 +1,5 @@
 import { sha256Hex } from '../knowledge/artifact-identity.ts';
-import { vaultSlug } from './personal-vault.ts';
+import { MEMORY_SOURCE_TYPE, vaultSlug } from './personal-vault.ts';
 import { isIP } from 'node:net';
 
 // Identity v2 (Move 59) scopes a connection id to its tenant, so two
@@ -16,7 +16,7 @@ export const X_SOURCE_TYPE = 'x';
 export const X_APPROVED_ROOT = 'X: bookmarks (own account)';
 export const WEB_SOURCE_TYPE = 'web';
 export const LOCAL_SOURCE_TYPE = 'local';
-export const MEMORY_SOURCE_TYPE = 'memory';
+export { MEMORY_SOURCE_TYPE };
 export const PROJECT_SOURCE_TYPE = 'project';
 export const SKILL_SOURCE_TYPE = 'skill';
 

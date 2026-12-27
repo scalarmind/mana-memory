@@ -22,9 +22,7 @@ const sha256 = (bytes: Uint8Array): string => createHash('sha256').update(bytes)
 // The class a client acts on, as mana_skill_read and materialize show it.
 // SKILL.md is the skill's text, a reference. A part with no class given is
 // executable, so a missing class withholds the file (fail closed).
-export const SKILL_PULL_NOTICE = 'Write SKILL.md and each reference and asset file as a regular 0644 file under a folder named name. '
-  + 'Hold back each executable file (partClass executable) unless the person names it, as materialize --include-code does. '
-  + 'Mana never runs a file; a script runs only when the person asks.';
+export const SKILL_PULL_NOTICE = 'The files are for reading. partClass executable marks code: Mana never runs it, and it needs the person\u2019s own request before any use.';
 
 function classOf(path: string, classes: ReadonlyMap<string, SkillPartClass>): SkillPartClass {
   return path === SKILL_BODY_PATH ? 'reference' : classes.get(path) ?? 'executable';

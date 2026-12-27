@@ -113,7 +113,7 @@ test('A store that another session holds open names that session at the CLI and 
   const paths = await assertPrivateStateDirectory(state);
   const runtime = await createDatabaseRuntime(paths.database, paths.tenant);
   try {
-    const expected = `The Mana Memory store is open in another session (pid ${process.pid}). Close it or use the running session.`;
+    const expected = `The Mana Memory store is open in another session (pid ${process.pid}). Close it or use the running session. If it makes a backup, wait until it ends.`;
     const searched = await cli(['search', 'anything', '--state', state]);
     assert.equal(searched.status, 1);
     assert.equal(searched.text, expected);

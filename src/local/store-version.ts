@@ -5,6 +5,7 @@
 // such, so the person knows to create a new store.
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { shellWord } from '../mcp/connect-prompt.ts';
 
 const OPEN_FAILURE = /PGlite failed to initialize/u;
 
@@ -34,14 +35,33 @@ export function storeVersionError(found: string, expected: string): string | nul
     + 'Create a new store in another folder: mana init --state <folder>.';
 }
 
+// A store that a person put back by hand, with `cp -R` or `docker compose cp`,
+// has other rights or another owner. The next step repairs exactly that.
+const RIGHTS = /^The state directory (?:must not grant access to group or other users|(belongs to another user))\.$/u;
+
+function rightsStep(stateDirectory: string, message: string, inContainer: boolean): string | null {
+  const found = RIGHTS.exec(message);
+  if (found === null) return null;
+  const folder = shellWord(stateDirectory);
+  if (inContainer) {
+    // A copy of a running store holds its lock too. A server that started before the
+    // rights changed can still hold the store, so it stops first.
+    return `docker compose stop && docker compose run --rm --user root --entrypoint sh mana -c "chown -R node:node ${folder} && chmod 700 ${folder} && rm -f ${folder}/pglite.mana.lock" && docker compose up -d --wait`;
+  }
+  return found[1] === undefined ? `chmod 700 ${folder}` : `sudo chown -R "$(id -un)" ${folder}`;
+}
+
 // The error to show for a failure of a command on the store: a clear refusal
-// when PGlite could not open a store of another PostgreSQL version, else the
-// failure itself.
+// when PGlite could not open a store of another PostgreSQL version, the next
+// step when the rights of the folder are wrong, else the failure itself.
 export async function explainStoreFailure(
   stateDirectory: string | undefined,
   error: unknown,
   readMajor: () => Promise<string> = pgliteMajor,
+  inContainer: boolean = process.env['MANA_IN_CONTAINER'] === '1',
 ): Promise<unknown> {
+  const step = stateDirectory === undefined || !(error instanceof Error) ? null : rightsStep(stateDirectory, error.message, inContainer);
+  if (step !== null) return new Error(`${(error as Error).message} Next: ${step}`);
   if (stateDirectory === undefined || !(error instanceof Error) || !OPEN_FAILURE.test(error.message)) return error;
   let found: string;
   try {

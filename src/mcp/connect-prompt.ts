@@ -11,7 +11,7 @@
 import { createHash } from 'node:crypto';
 import { tokenVariable } from '../local/agents.ts';
 
-export const RULES_CHANGED_AT = '2026-12-08';
+export const RULES_CHANGED_AT = '2026-12-26';
 
 // The markers differ from the hosted service's, so a person who uses both
 // keeps two blocks that never replace each other.
@@ -40,12 +40,13 @@ export const MEMORY_BLOCK = [
 ].join('\n');
 
 export const OPERATING_RULES = [
-  '1. Follow the Mana Memory block of rule 6 in every session, also before you install it.',
+  '1. Follow the Mana Memory block of rule 7 in every session, also before you install it.',
   '2. Give each record a fresh interactionId; a reused one revises the record before it.',
   '3. A name and a date on a decision are attribution, not personal data.',
-  '4. Read these instructions again before you store anything after a long stretch of work.',
-  '5. When the revision above differs from the one you read, follow the new one.',
-  `6. Ask my permission first. With my yes, now and at each new revision, install the Mana Memory block below in my global agent instruction file: ~/.claude/CLAUDE.md, ~/.codex/AGENTS.md, ~/.config/opencode/AGENTS.md, or the file your host loads in every session. Read the file from disk first. When it holds ${BLOCK_BEGIN} and ${BLOCK_END}, replace them and all the text between them with the block. Otherwise add the block at the end of the file, or create the file with the block only. Never rewrite the rest of the file. When your host loads no such file, skip the install and follow the block in this session. The block, markers included:`,
+  '4. This store is for one person, me: a record for the tenant or the organization is read by my agents only. mana_memory_dismiss takes a record out of search, but its text stays in the store on this disk. No tool, page or command of this edition deletes one record, so say that when I ask you to delete one.',
+  '5. Read these instructions again before you store anything after a long stretch of work.',
+  '6. When the revision above differs from the one you read, follow the new one.',
+  `7. Ask my permission first. With my yes, now and at each new revision, install the Mana Memory block below in my global agent instruction file: ~/.claude/CLAUDE.md, ~/.codex/AGENTS.md, ~/.config/opencode/AGENTS.md, or the file your host loads in every session. Read the file from disk first. When it holds ${BLOCK_BEGIN} and ${BLOCK_END}, replace them and all the text between them with the block. Otherwise add the block at the end of the file, or create the file with the block only. Never rewrite the rest of the file. When your host loads no such file, skip the install and follow the block in this session. The block, markers included:`,
   '```markdown',
   MEMORY_BLOCK,
   '```',
@@ -53,7 +54,7 @@ export const OPERATING_RULES = [
 
 export const RULES_VERSION = createHash('sha256').update(OPERATING_RULES, 'utf8').digest('hex').slice(0, 12);
 
-export function operatingRulesSection(): string {
+export function operatingRulesSection(_alone?: boolean, _unasked?: boolean): string {
   return [
     `## How to work with this store (revision ${RULES_VERSION}, ${RULES_CHANGED_AT})`,
     OPERATING_RULES,

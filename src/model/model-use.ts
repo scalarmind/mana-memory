@@ -3,7 +3,7 @@
 // Mana Memory counts no model use: no plan meters it.
 export function noteModelRequest(): void {}
 
-export function noteModelResponse(): void {}
+export function noteModelResponse(_written?: boolean): void {}
 
 // A send to a model outside the host has no ledger in Mana Memory, so the send
 // fails closed: no line, no send.

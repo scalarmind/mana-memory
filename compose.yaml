@@ -1,7 +1,7 @@
 services:
   mana:
     build: .
-    image: mana-memory:0.4.0
+    image: mana-memory:0.5.1
     # The port is published on this machine only. Do not change 127.0.0.1.
     # When 8765 is taken, set MANA_PORT in a file named .env here.
     ports:

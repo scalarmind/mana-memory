@@ -41,6 +41,7 @@ export type RetrievalBounds = {
   // How long the hourly purge keeps a search trace, which holds the text of
   // each subquery, and a cached query vector.
   readonly searchTraceRetentionDays: number;
+  readonly readLogRetentionDays: number;
 };
 
 export type RetrievalBoundDefinition = {
@@ -128,6 +129,10 @@ export const RETRIEVAL_BOUND_DEFINITIONS: Readonly<Record<keyof RetrievalBounds,
   searchTraceRetentionDays: {
     key: 'MANA_SEARCH_TRACE_RETENTION_DAYS', defaultValue: 30, minimum: 1, maximum: 365, unit: 'days',
     purpose: 'how long the purge keeps a search trace and a cached query vector',
+  },
+  readLogRetentionDays: {
+    key: 'MANA_READ_LOG_RETENTION_DAYS', defaultValue: 365, minimum: 1, maximum: 1_095, unit: 'days',
+    purpose: 'how long the purge keeps the log of who was given which record',
   },
 });
 

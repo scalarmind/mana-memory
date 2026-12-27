@@ -521,6 +521,9 @@ const eventCatalog: ReadonlySet<string> = new Set([
   // Issue #585 (migration 072): the organization of a tenant was deleted in
   // the sign-in provider, and the tenant is closed.
   'tenant_closed',
+  // Issue #1471 (migration 096): an operator opened a closed tenant again, or
+  // the erase of its data started or ended.
+  'tenant_reopened', 'tenant_erase_started', 'tenant_erased',
   // Issue #881 (migration 076): an admin changed the answer check mode of
   // the tenant.
   'tenant_judgment_set',
@@ -529,6 +532,10 @@ const eventCatalog: ReadonlySet<string> = new Set([
   'model_content_sent',
   // Issue #1162 (migration 085): a sign-in recorded the SCIM id of a binding.
   'oauth_subject_binding_scim_id',
+  // Migration 097: an organization said that it buys Solo for work.
+  'professional_purchase_stated',
+  // Migration 100: an admin turned the saving without being asked on or off.
+  'unasked_saving_set',
 ]);
 
 function isCount(value: unknown): boolean {
@@ -550,6 +557,11 @@ const payloadShapes: ReadonlyMap<string, Readonly<Record<string, (value: unknown
     host: (value: unknown) => typeof value === 'string' && value.length > 0 && value.length <= 512,
     surface: (value: unknown) => value === 'chat' || value === 'embeddings',
     bytes: isCount,
+  }],
+  ['unasked_saving_set', { on: (value: unknown) => typeof value === 'boolean' }],
+  ['professional_purchase_stated', {
+    plan_id: (value: unknown) => value === 'solo',
+    statement: (value: unknown) => typeof value === 'string' && value.length > 0 && value.length <= 200,
   }],
 ]);
 

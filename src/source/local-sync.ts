@@ -1,6 +1,6 @@
 import { lstat, readFile, readdir, realpath, stat } from 'node:fs/promises';
 import { basename, dirname, relative, resolve, sep } from 'node:path';
-import type { DatabaseHandle, DatabaseTransaction } from '../storage/database.ts';
+import type { DatabaseClient, DatabaseHandle, DatabaseTransaction } from '../storage/database.ts';
 import { captureArtifacts, type CaptureOutcome } from '../ingestion/capture.ts';
 import {
   type DeltaDatabase, requireProjectionUpdated, updatedGeneration, updateProjection, writeWithProjectionDelta,
@@ -231,7 +231,7 @@ export async function deletedLocalRevisions(database: DatabaseHandle, connection
 
 // Move 214: the record that one revision of a file resolved to in an earlier
 // run, found by the revision's native id (its path and its content hash).
-async function revisionRecord(database: DatabaseHandle, connectionId: string, revisionNativeId: string): Promise<{
+async function revisionRecord(database: Pick<DatabaseClient, 'query'>, connectionId: string, revisionNativeId: string): Promise<{
   readonly artifactId: string; readonly eventSequence: number | bigint; readonly deleted: boolean;
 } | null> {
   const result = await database.query<{ artifact_id: string; discovered_seq: number | bigint; deleted: boolean }>(
@@ -242,6 +242,18 @@ async function revisionRecord(database: DatabaseHandle, connectionId: string, re
   const row = result.rows[0];
   return row === undefined ? null
     : { artifactId: row.artifact_id, eventSequence: row.discovered_seq, deleted: row.deleted };
+}
+
+// What the inventory holds for one file now. The caller holds the ledger lock,
+// so no other run changes it before the commit.
+async function heldFile(transaction: DatabaseTransaction, connectionId: string, nativeId: string): Promise<{
+  readonly artifactId: string; readonly state: string;
+} | undefined> {
+  const row = (await transaction.query<{ artifact_id: string; synchronization_state: string }>(
+    `SELECT artifact_id, synchronization_state FROM canon.local_source_inventory
+      WHERE connection_id = $1 AND native_id = $2`, [connectionId, nativeId],
+  )).rows[0];
+  return row === undefined ? undefined : { artifactId: row.artifact_id, state: row.synchronization_state };
 }
 
 async function recordInventory(transaction: DatabaseTransaction, input: {
@@ -497,57 +509,28 @@ export async function applyLocalFiles(input: {
     // and the inventory holds it against the deleted record, so the next run
     // finds it unchanged.
     const earlier = await revisionRecord(input.database, input.connectionId, normalized.artifact.nativeId);
-    let resolved: {
+    type Resolved = {
       readonly artifactId: string; readonly eventSequence: number | bigint;
       readonly outcome: CaptureOutcome | null; readonly deleted: boolean;
     };
-    if (earlier?.deleted === true) {
-      skipped.push({ path: file.relativePath, reason: 'deleted' });
-      resolved = { artifactId: earlier.artifactId, eventSequence: earlier.eventSequence, outcome: null, deleted: true };
-    } else {
-      // Seen, so it is not marked missing, and left for the next run.
-      if (input.maximumCaptures !== undefined && outcomes.length >= input.maximumCaptures) {
-        remaining += 1;
-        continue;
-      }
-      const captured = await captureArtifacts({
-        database: input.database, blobStore: input.blobStore, connectionId: input.connectionId,
-        artifacts: [normalized.artifact], actorPrincipal: input.actorPrincipal, actorAgent: input.actorAgent,
-        now: input.now,
-      });
-      const outcome = captured[0];
-      if (outcome === undefined || outcome.artifactId === null) throw new Error('The local capture produced no artifact.');
-      outcomes.push(outcome);
-      if (outcome.outcome === 'quarantined') quarantined.push(file.relativePath);
-      // A revision with other bytes but the same text can resolve to a
-      // deleted record through its dedupe hash. The capture then stores the
-      // new bytes, and the record stays deleted.
-      const record = await revisionRecord(input.database, input.connectionId, normalized.artifact.nativeId);
-      if (record === null) throw new Error('The local source record is absent after capture.');
-      resolved = { artifactId: outcome.artifactId, eventSequence: record.eventSequence, outcome, deleted: record.deleted };
-    }
-    const artifactId = resolved.artifactId;
     const actor = { actorPrincipal: input.actorPrincipal, actorAgent: input.actorAgent, now: input.now };
-    const recordFile = async (database: DeltaDatabase): Promise<void> => database.transaction(async (transaction) => {
-      // The ledger lock comes before the inventory and artifact rows, in the
-      // order of every writer that appends first (slice X1).
-      await lockTenantLedger(transaction);
+    // The revision that this one replaces is read here, under the ledger lock:
+    // another computer can have sent the note since this run read the inventory.
+    const recordFile = async (transaction: DatabaseTransaction, resolved: Resolved): Promise<void> => {
+      const { artifactId } = resolved;
+      const replaced = (await heldFile(transaction, input.connectionId, normalized.stableNativeId))?.artifactId;
       await recordInventory(transaction, {
         connectionId: input.connectionId, nativeId: normalized.stableNativeId, file,
         contentSha256: normalized.contentSha256, artifactId, now: input.now, eventSequence: resolved.eventSequence,
       });
-      if (previous !== undefined && previous.artifactId !== artifactId) {
+      if (replaced !== undefined && replaced !== artifactId) {
         // A deleted record takes no scope: only its own restore changes it.
         if (!resolved.deleted) {
-          await carryCollectionMemberships(transaction, {
-            previousArtifactId: previous.artifactId, nextArtifactId: artifactId, ...actor,
-          });
-          await carryAccessSegments(transaction, {
-            previousArtifactId: previous.artifactId, nextArtifactId: artifactId, ...actor,
-          });
+          await carryCollectionMemberships(transaction, { previousArtifactId: replaced, nextArtifactId: artifactId, ...actor });
+          await carryAccessSegments(transaction, { previousArtifactId: replaced, nextArtifactId: artifactId, ...actor });
         }
         await archiveIfUnreferenced(transaction, {
-          artifactId: previous.artifactId, ...actor, reason: 'A local file has a new captured revision.',
+          artifactId: replaced, ...actor, reason: 'A local file has a new captured revision.',
         });
       }
       // After the carry, so the record comes back under the scope that the
@@ -557,35 +540,77 @@ export async function applyLocalFiles(input: {
           connectionId: input.connectionId, revisionNativeId: normalized.artifact.nativeId, artifactId, ...actor,
         });
       }
-    });
-    // Slice W5c. A revision that resolved to an artifact the store held
-    // before this capture takes the segments of the revision it replaces.
-    // That artifact is mostly an archived revision, which no generation
-    // projects; but a quarantined revision is not archived, and its release
-    // projects it again with no file that refers to it. A narrowing of that
-    // artifact would leave it, and each memory that cites it, wider than its
-    // canonical scope until the update after the run, so the update runs in
-    // this transaction, as in the segment writers of slice W5a. A statement
-    // that fails there refuses this file's step, which the next run takes
-    // again. A rebuild that fails after the commit stops the run with its
-    // error, as the rebuild at the end of a run did; the step is stored.
-    const reuses = previous !== undefined && previous.artifactId !== artifactId && !resolved.deleted
-      && resolved.outcome?.outcome !== 'captured';
+    };
     try {
-      if (reuses) {
-        requireProjectionUpdated((await writeWithProjectionDelta({
-          database: input.database, actorPrincipal: input.actorPrincipal, now: input.now, write: recordFile,
-        })).update);
+      let resolved: Resolved;
+      let recorded = false;
+      if (earlier?.deleted === true) {
+        skipped.push({ path: file.relativePath, reason: 'deleted' });
+        resolved = { artifactId: earlier.artifactId, eventSequence: earlier.eventSequence, outcome: null, deleted: true };
       } else {
-        await recordFile(input.database);
+        // Seen, so it is not marked missing, and left for the next run.
+        if (input.maximumCaptures !== undefined && outcomes.length >= input.maximumCaptures) {
+          remaining += 1;
+          continue;
+        }
+        const captured: { value?: Resolved } = {};
+        await captureArtifacts({
+          database: input.database, blobStore: input.blobStore, connectionId: input.connectionId,
+          artifacts: [normalized.artifact], actorPrincipal: input.actorPrincipal, actorAgent: input.actorAgent,
+          now: input.now,
+          // A new revision and its place in the inventory are one commit. A
+          // run that stopped between the two left a published text that no
+          // file names, and that no later run or removal could find.
+          beforeCommit: async (transaction, [outcome]) => {
+            if (outcome === undefined || outcome.artifactId === null) throw new Error('The local capture produced no artifact.');
+            // A revision with other bytes but the same text can resolve to a
+            // deleted record through its dedupe hash. The capture then stores
+            // the new bytes, and the record stays deleted.
+            const record = await revisionRecord(transaction, input.connectionId, normalized.artifact.nativeId);
+            if (record === null) throw new Error('The local source record is absent after capture.');
+            const value = { artifactId: outcome.artifactId, eventSequence: record.eventSequence, outcome, deleted: record.deleted };
+            captured.value = value;
+            if (outcome.outcome !== 'captured') return;
+            await recordFile(transaction, value);
+            recorded = true;
+          },
+        });
+        if (captured.value === undefined) throw new Error('The local capture produced no artifact.');
+        resolved = captured.value;
       }
+      // Slice W5c. A revision that resolved to an artifact the store held
+      // before this capture takes the segments of the revision it replaces.
+      // That artifact is mostly an archived revision, which no generation
+      // projects; but a quarantined revision is not archived, and its release
+      // projects it again with no file that refers to it. A narrowing of that
+      // artifact would leave it, and each memory that cites it, wider than its
+      // canonical scope until the update after the run, so the update runs in
+      // this transaction, as in the segment writers of slice W5a. A statement
+      // that fails there refuses this file's step, which the next run takes
+      // again. A rebuild that fails after the commit stops the run with its
+      // error, as the rebuild at the end of a run did; the step is stored.
+      if (!recorded) {
+        const place = async (database: DeltaDatabase): Promise<void> => database.transaction(async (transaction) => {
+          // The ledger lock comes before the inventory and artifact rows, in
+          // the order of every writer that appends first (slice X1).
+          await lockTenantLedger(transaction);
+          await recordFile(transaction, resolved);
+        });
+        if (previous !== undefined && previous.artifactId !== resolved.artifactId && !resolved.deleted) {
+          requireProjectionUpdated((await writeWithProjectionDelta({
+            database: input.database, actorPrincipal: input.actorPrincipal, now: input.now, write: place,
+          })).update);
+        } else {
+          await place(input.database);
+        }
+      }
+      if (resolved.outcome !== null) outcomes.push(resolved.outcome);
+      if (resolved.outcome?.outcome === 'quarantined') quarantined.push(file.relativePath);
     } catch (error) {
       // Issue #183: a refused carry rolls back this file's step only. The
       // file is named and stays out of the inventory, so each run takes it
       // again until an admin narrows the note; the next files still sync.
       if (!(error instanceof RestrictedWideningError)) throw error;
-      if (resolved.outcome !== null) outcomes.pop();
-      if (resolved.outcome?.outcome === 'quarantined') quarantined.pop();
       skipped.push({ path: file.relativePath, reason: 'restricted_source' });
     }
   }
@@ -615,8 +640,12 @@ export async function markMissingLocal(input: {
       unfinished += 1;
       continue;
     }
-    missing += 1;
-    await input.database.transaction(async (transaction) => {
+    const marked = await input.database.transaction(async (transaction) => {
+      await lockTenantLedger(transaction);
+      // Another computer can have sent the note since this run read the
+      // inventory. That text is current, and its own run decides about it.
+      const held = await heldFile(transaction, input.connectionId, nativeId);
+      if (held === undefined || held.state === 'missing' || held.artifactId !== previous.artifactId) return false;
       const event = await appendEvent(transaction, {
         type: 'resource_missing', payload: { connection_id: input.connectionId, native_id: nativeId },
         recordedAt: input.now, validFrom: input.now, actorPrincipal: input.actorPrincipal,
@@ -632,7 +661,9 @@ export async function markMissingLocal(input: {
         artifactId: previous.artifactId, actorPrincipal: input.actorPrincipal, actorAgent: input.actorAgent,
         now: input.now, reason: 'The local file is missing from its registered root.',
       });
+      return true;
     });
+    if (marked) missing += 1;
   }
   return { missing, unfinished };
 }

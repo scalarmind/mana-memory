@@ -43,10 +43,13 @@ export const READ_TOOL_RESULTS = {
       artifactId: z.string(), memoryKey: z.string().nullable(), title: z.string(),
       preview: z.string(), state: z.string(),
     })),
+    next: z.string().optional(),
   }),
   mana_memory_read: z.looseObject({
     artifactId: z.string(), memoryKey: z.string().nullable(), title: z.string(),
-    text: z.string(), state: z.string(), evidence: z.array(evidenceBlock),
+    text: z.string(), state: z.string(),
+    // Either the text of the block, or inMemoryText: it stands in `text` above.
+    evidence: z.array(z.looseObject({ blockId: z.string(), text: z.string().optional(), inMemoryText: z.boolean().optional() })),
   }),
   mana_standing_instructions: z.looseObject({
     text: z.string(),
@@ -60,3 +63,18 @@ export const READ_TOOL_RESULTS = {
 } as const;
 
 export type ReadToolName = keyof typeof READ_TOOL_RESULTS;
+
+const RECORD_ID = /^art_[0-9a-f]{64}$/u;
+
+// The records that an answer hands over, for the read log: each object with
+// its own artifactId. An id under another name (a source, a prior version) is
+// a name and no text.
+export function handedRecords(value: unknown, held: Set<string> = new Set()): ReadonlySet<string> {
+  if (Array.isArray(value)) for (const one of value) handedRecords(one, held);
+  else if (typeof value === 'object' && value !== null) {
+    for (const [name, one] of Object.entries(value)) {
+      if (name === 'artifactId' && typeof one === 'string') { if (RECORD_ID.test(one)) held.add(one); } else if (typeof one === 'object') handedRecords(one, held);
+    }
+  }
+  return held;
+}

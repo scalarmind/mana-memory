@@ -51,6 +51,8 @@ export const PROJECTION_CLASSES: Readonly<Record<ProjectionClass, readonly strin
     'oauth_subject_binding_revoked', 'oauth_subject_binding_rebound', 'oauth_subject_binding_role_event', 'oauth_subject_binding_scim_id',
     'oauth_client_approved',
     'oauth_client_approval_revoked', 'oauth_client_pruned',
+    // Issue #1401: a sign-in refused because the plan is full, once a day.
+    'access_denied',
     'terms_accepted', 'tenant_plan_set', 'graph_visited', 'graph_topics_set',
     'evidence_feedback_recorded', 'retrieval_feedback_recorded', 'interest_reviewed',
     'source_verified', 'vault_synchronized', 'session_started', 'session_committed',
@@ -66,10 +68,15 @@ export const PROJECTION_CLASSES: Readonly<Record<ProjectionClass, readonly strin
     // A keep of a review queue row (migration 070) changes no memory row;
     // the queue reads it at query time.
     'memory_review_kept',
-    // A closed tenant (migration 072) changes no projected row.
-    'tenant_closed',
+    // These stand in the ledger of the administrative tenant, not of the
+    // closed one (migrations 072 and 096), and change no projected row there.
+    'tenant_closed', 'tenant_reopened', 'tenant_erase_started', 'tenant_erased',
     // The answer check mode (migration 076) changes no projected row.
     'tenant_judgment_set',
+    // The yes before the checkout of Solo (migration 097) changes no projected row.
+    'professional_purchase_stated',
+    // A setting for the start text of the agents (migration 100) changes no projected row.
+    'unasked_saving_set',
   ],
   state: ['memory_dismissed', 'memory_superseded', 'inferred_memory_reviewed'],
   // payload.artifact_id names the artifact.
@@ -95,7 +102,7 @@ export const PROJECTION_CLASSES: Readonly<Record<ProjectionClass, readonly strin
     'policy_changed', 'rollback_activated', 'source_disconnected', 'source_revoked',
     'memory_demoted',
     'artifact_added', 'owner_assigned', 'document_parsed', 'claim_proposed', 'claim_verified',
-    'claim_disputed', 'access_requested', 'access_denied', 'partial_view_created',
+    'claim_disputed', 'access_requested', 'partial_view_created',
     'evidence_retrieved', 'exposure_charged', 'profile_created', 'security_checks_recorded',
     // Issue #176: one reset of the demo tenant, once a day.
     'demo_reset',
@@ -164,7 +171,13 @@ export function projectionTouch(event: ProjectionEvent): ProjectionTouch {
   const projectionClassOfType = projectionClass(event.type);
   if (projectionClassOfType === null) return UNCLASSIFIED;
   if (projectionClassOfType === 'neutral') return NEUTRAL;
-  if (projectionClassOfType === 'state') return STATE;
+  if (projectionClassOfType === 'state') {
+    // A take-back refuses the search row of each version, also of one whose
+    // readers do not change, so each needs a new row.
+    const versions = fieldsOf(event.payload)?.['versions'];
+    if (versions === undefined) return STATE;
+    return Array.isArray(versions) && versions.every(isArtifactId) ? artifacts(versions, []) : MALFORMED;
+  }
   if (projectionClassOfType === 'full') return FULL_CLASS;
   const fields = fieldsOf(event.payload);
   if (fields === null) return MALFORMED;

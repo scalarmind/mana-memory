@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
@@ -29,6 +29,23 @@ test('A failure that is not a PGlite open failure stays as it is.', async (t) =>
   assert.equal(await explainStoreFailure(undefined, unknownFolder, async () => '19'), unknownFolder);
   const open = new Error('PGlite failed to initialize properly');
   assert.equal(await explainStoreFailure(stateDirectory, open, async () => '19'), open, 'no PG_VERSION: the failure stays');
+});
+
+test('A store with the wrong rights or owner is refused with the command that repairs it.', async (t) => {
+  const stateDirectory = await folder(t);
+  const errors: string[] = [];
+  const run = async (...args: string[]) => main([...args, '--state', stateDirectory], {}, { log: () => {}, error: (line) => { errors.push(line); } });
+  assert.equal(await run('init'), 0);
+  // As `cp -R` leaves a copy.
+  await chmod(stateDirectory, 0o755);
+  assert.equal(await run('memory', 'list'), 1);
+  assert.deepEqual(errors, [`The state directory must not grant access to group or other users. Next: chmod 700 ${stateDirectory}`]);
+  await chmod(stateDirectory, 0o700);
+  assert.equal(await run('memory', 'list'), 0);
+  const other = new Error('The state directory belongs to another user.');
+  const explained = async (inContainer: boolean) => (await explainStoreFailure('/data/my store', other, async () => '19', inContainer) as Error).message;
+  assert.equal(await explained(false), `The state directory belongs to another user. Next: sudo chown -R "$(id -un)" '/data/my store'`);
+  assert.match(await explained(true), /Next: docker compose stop && docker compose run --rm --user root --entrypoint sh mana -c "chown -R node:node .+ && rm -f .+\/pglite\.mana\.lock" && docker compose up -d --wait$/u);
 });
 
 test('A new store holds the PostgreSQL major version of the installed PGlite.', async (t) => {

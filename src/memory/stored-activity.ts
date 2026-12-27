@@ -304,7 +304,7 @@ export async function readStoredActivity(database: DatabaseClient, input: {
 
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'] as const;
 
-function dayOf(value: string): string {
+export function dayOf(value: string): string {
   const at = new Date(value);
   return `${at.getUTCDate()} ${MONTHS[at.getUTCMonth()] ?? ''} ${at.getUTCFullYear()}`;
 }
