@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 620 370" width="620" height="370" role="img" aria-label="A drawing of two agents that share one memory">
+<style>.m{font:17px ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;white-space:pre}.s{font:17px -apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif}</style>
+<rect x="1" y="1" width="618" height="156" rx="10" fill="#151b26" stroke="#3a4558"/>
+<path d="M1 41V11a10 10 0 0 1 10-10H609a10 10 0 0 1 10 10V41Z" fill="#1e2634" stroke="#3a4558"/>
+<text x="20" y="27" class="s" font-weight="600" fill="#eef1f6">Claude Code</text><text x="600" y="27" class="s" text-anchor="end" fill="#a3adbd">Monday</text>
+<text x="20" y="73" class="m" fill="#eef1f6">&gt; Remember: a wrong reading is marked, never deleted.</text>
+<text x="20" y="111" class="m" fill="#8ab8ff">mana  remember</text>
+<text x="20" y="137" class="m" fill="#8fd0ae">&#10003; Stored as decision/wrong-readings</text>
+<rect x="1" y="175" width="618" height="194" rx="10" fill="#151b26" stroke="#3a4558"/>
+<path d="M1 215V185a10 10 0 0 1 10-10H609a10 10 0 0 1 10 10V215Z" fill="#1e2634" stroke="#3a4558"/>
+<text x="20" y="201" class="s" font-weight="600" fill="#eef1f6">Codex</text><text x="600" y="201" class="s" text-anchor="end" fill="#a3adbd">Thursday</text>
+<text x="20" y="247" class="m" fill="#eef1f6">&gt; Clean the readings before the map goes out.</text>
+<text x="20" y="285" class="m" fill="#8ab8ff">mana  search "wrong readings"</text>
+<text x="20" y="311" class="m" fill="#8fd0ae">&#10003; Found decision/wrong-readings</text>
+<text x="20" y="349" class="m" fill="#eef1f6">The wrong rows are marked, and none is deleted.</text>
+</svg>

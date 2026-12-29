@@ -577,6 +577,42 @@ export async function readableTexts(
   return new Map(rows.map((row) => [row.artifact_id, { title: shownTitle(row.title), body: row.body }]));
 }
 
+// The newest active memories that this person wrote and this requester reads,
+// newest first. The candidates are five times as many as asked, so the cost
+// does not grow with the store. The joins start from those rows: from a list of
+// ids, Postgres read the whole store and took 20 times as long (2026-12-27).
+export async function newestReadableMemories(input: ReaderInput & {
+  readonly excludedArtifactId: string | null; readonly collectionIds: readonly string[] | null; readonly limit: number;
+}): Promise<readonly { readonly title: string; readonly text: string }[]> {
+  const generationId = await activeGenerationId(input.database);
+  if (generationId === null) return [];
+  const facts = await authorizationFacts(input.database, input.requester);
+  const predicate = buildAuthorizationPredicate(input.requester, {
+    action: 'get', evaluatedAt: input.evaluatedAt, currentPolicyEpoch: facts.currentPolicyEpoch, generationId,
+    grantRevoked: facts.grantRevoked, dedicatedApprovals: [], combinationLimits: {}, parameterOffset: 6,
+  });
+  if (predicate.admitsNothing) return [];
+  const { rows } = await input.database.query<{ title: string; body: string }>(`
+WITH own AS MATERIALIZED (
+  SELECT memory.artifact_id, memory.created_seq FROM canon.memory_record memory
+  WHERE memory.creator_principal = $1 AND memory.state = 'active' AND ($2::text IS NULL OR memory.artifact_id <> $2)
+    AND memory.valid_from <= $5::timestamptz AND (memory.valid_until IS NULL OR memory.valid_until > $5::timestamptz)
+    AND ($3::text[] IS NULL OR EXISTS (
+      SELECT 1 FROM canon.collection_membership membership
+      WHERE membership.artifact_id = memory.artifact_id AND membership.removed_seq IS NULL AND membership.collection_id = ANY($3::text[])))
+  ORDER BY memory.created_seq DESC LIMIT 5 * $4::int
+)
+SELECT d.title, d.body FROM own
+JOIN derived.search_document d ON d.artifact_id = own.artifact_id
+JOIN canon.artifact a ON a.artifact_id = own.artifact_id
+JOIN canon.policy_exposure e ON e.artifact_id = own.artifact_id
+WHERE ${predicate.sql}
+ORDER BY own.created_seq DESC, own.artifact_id LIMIT $4`, [
+    input.requester.identity.principalId, input.excludedArtifactId, input.collectionIds, input.limit, input.evaluatedAt, ...predicate.parameters,
+  ]);
+  return rows.map((row) => ({ title: shownTitle(row.title), text: row.body }));
+}
+
 // The keyed memories after one key, in code-point order. A key is listed
 // only when the requester may read the active memory under it now, so no
 // caller learns the name or the number of the other keys.

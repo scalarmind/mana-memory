@@ -28,8 +28,8 @@ import type { AskedMeaning } from './meaning.ts';
 const MAXIMUM_TERMS = 16;
 const MAXIMUM_RESULTS = 50;
 const SHORTEST_STEM = 4;
-// The weight of the meaning beside the words, for one standard deviation. Set on
-// the tuning half of the measure.
+// The weight of the meaning beside the words, for one standard deviation, with a
+// model that has no weight of its own (local/meaning-model.ts).
 const MEANING_WEIGHT = 6;
 // What all memories have in common says nothing about one of them, so their mean
 // is taken away first. Few memories say little about what is common, so the mean
@@ -221,7 +221,7 @@ by_meaning AS MATERIALIZED (
 ),
 kept AS MATERIALIZED (
   -- Without words in common, a memory must be closer to the question than the average one.
-  SELECT artifact_id, document_id, w.every_word, COALESCE(w.score, 0) + ${MEANING_WEIGHT} * COALESCE(m.closer, 0) AS score
+  SELECT artifact_id, document_id, w.every_word, COALESCE(w.score, 0) + ${Number(meaning?.weight ?? MEANING_WEIGHT)} * COALESCE(m.closer, 0) AS score
   FROM by_words w FULL JOIN by_meaning m USING (artifact_id, document_id)
   WHERE w.score IS NOT NULL OR m.closer >= 0
   ORDER BY score DESC, artifact_id LIMIT ${MAXIMUM_RESULTS}

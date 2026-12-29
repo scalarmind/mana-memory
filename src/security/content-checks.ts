@@ -33,6 +33,12 @@ function foldHidden(text: string): string {
     .replace(ignorable, '');
 }
 const forbiddenControl = /[\u0001-\u0008\u000B\u000C\u000E-\u001F\u007F]/u;
+const BYTES_32 = '[A-Za-z0-9+/]{43}=(?![\\w=])';
+const SHARED_KEY = '(?:pre-?shared[ _-]?key|clé (?:pré-?)?partagée|\\bPSK\\b)';
+const OTHER_KEY = '(?:publi[cq]|pubkey|sha-?\\d|hash|hachage|checksum|somme de contrôle|digest|condensat|fingerprint|empreinte)';
+const RECOVERY_WORDS = String.raw`(?:(?:seed|recovery|mnemonic|backup) (?:words|phrase)|phrase (?:secrète )?de (?:secours|récupération)|mots de (?:secours|récupération))`;
+// The words that a sentence uses and that are in no list of BIP-39.
+const WORD = String.raw`(?!(?:the|and|for|with|are|not|from|your|les|des|une|pour|dans|avec|sur|est|qui|que) )\p{L}{3,8}`;
 const credentialPatterns = [
   /-----BEGIN (?:RSA |EC |OPENSSH |DSA |ENCRYPTED )?PRIVATE KEY-----/u,
   /-----BEGIN PGP PRIVATE KEY BLOCK-----/u,
@@ -73,6 +79,25 @@ const credentialPatterns = [
   /\bAccountKey=[A-Za-z0-9+/]{40,}={0,2}/u,
   /\bcurl\b[^\n]{0,200}\s(?:-u|--user)[ =]?["']?[^\s:"'$<]{1,80}:[^\s"'$<]{4,}/u,
   /\bsshpass\s+-p\s?["']?[^\s"'$<]{4,}/u,
+  // 26 December 2026: values with a documented form and no published prefix. Where the form alone could be a
+  // hash or an id, the name of the thing beside it is part of the pattern. In the order of the lines:
+  // Telegram bot (core.telegram.org/bots/features), Azure app secret (gitleaks azure-ad-client-secret),
+  // Mapbox secret and temporary token (docs.mapbox.com/accounts/guides/tokens; `pk.` is public and passes),
+  // OpenWeather key in an address (openweathermap.org/appid).
+  /(?<![\w.:-])(?:bot)?\d{6,12}:A[A-Za-z0-9_-]{34}(?![\w-])/u,
+  /(?<![\w.~-])[A-Za-z0-9_~.]{3}\dQ~[A-Za-z0-9_~.-]{31,34}(?![\w~-])/u,
+  /\b[st]k\.eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{22}(?![\w-])/u,
+  /[?&;]appid=[a-f0-9]{32}(?![\w-])/iu,
+  // The shared key of a WireGuard tunnel: 32 bytes in base64, behind its name or "in the field PresharedKey"
+  // (man 8 wg). A public key and a checksum have the same form, so a line that names one
+  // before the value passes, and so does `wg set wg0 peer <public key> preshared-key /path`.
+  new RegExp(`${SHARED_KEY}(?:(?!${OTHER_KEY})[^\\n;]){0,60}?(?<![\\w+/-])${BYTES_32}`, 'iu'),
+  new RegExp(`(?<![\\w+/=-])${BYTES_32}(?<!(?:${OTHER_KEY}|peer|\\bpair)[^\\n]{0,60}[^\\w+/].{44})[ \\p{L}]{1,40}?${SHARED_KEY}`, 'iu'),
+  // A header that signs in, in a curl command (gitleaks curl-auth-header; here 32 characters or more).
+  // The name of an id or of a digest, such as `CF-Access-Client-Id`, does not count.
+  /\bcurl\b(?:[^\n]|\\\n){0,200}?\s(?:-H|--header)[ =]?["'](?![\w-]{0,60}(?:id|digest|hash|checksum|signature|nonce):)(?:[\w-]{0,40}-)?(?:acc[eè]s|access|auth|authorization)(?:-[\w-]{0,40})?:\s?(?:token )?(?=[a-z]{0,40}\d)(?=\d{0,40}[a-z])[a-z0-9]{32,}["']/iu,
+  // The recovery words of a wallet: 12, 15, 18, 21 or 24 words of 3 to 8 letters, and nothing behind them (BIP-39).
+  new RegExp(String.raw`${RECOVERY_WORDS}[^\n.:]{0,60}[:\n]\s{0,4}(?:${WORD} ${WORD} ${WORD} ){3,7}${WORD} ${WORD} ${WORD}[.\x60"']{0,2}[^\S\n]*(?:\n|$)`, 'iu'),
 ] as const;
 
 function patternMatches(text: string): number {
@@ -172,8 +197,10 @@ function cueFindings(text: string): readonly SecurityFinding[] {
 // imported title was not, and its source bytes keep the whole of it.
 export const TITLE_MAXIMUM_CHARACTERS = 200;
 export const WITHHELD_TITLE = 'Title withheld: it failed a content check';
-// The refusal of a memory text that holds a password or a key. It names no part of the text.
-export const MEMORY_CREDENTIAL_REFUSAL = 'The memory text contains a credential candidate.';
+// The refusals of a text that holds a password or a key. Each says what to do and names no part of the text. A batch
+// cuts a reason at 160 characters. The Mac app finds "credential candidate" in them.
+export const MEMORY_CREDENTIAL_REFUSAL = 'The memory text contains a credential candidate, so it was not stored. Write it again without the value, and name the place that keeps the value.';
+export const reasonCredentialRefusal = (field: string): string => `The ${field} contains a credential candidate, so nothing was stored. Write it again without the value.`;
 export const TITLE_REFUSAL = 'The title failed the content security check. Name it again in one plain line.';
 
 // An invisible character with no use in a title. The bidirectional overrides

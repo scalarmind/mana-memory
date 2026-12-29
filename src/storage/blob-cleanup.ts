@@ -36,14 +36,15 @@ export type CleanupDatabase = {
 
 // Stores the files of a write inside its transaction, before the ledger lock.
 // Each put ends before an error leaves, so the removal comes after all.
+// `sentBefore` is a read that the caller sent and did not wait for: the first
+// put waits for it too, and its error stores nothing.
 export async function storeBlobs(
-  transaction: DatabaseTransaction, blobStore: BlobStore, files: ReadonlyMap<string, Uint8Array>,
+  transaction: DatabaseTransaction, blobStore: BlobStore, files: ReadonlyMap<string, Uint8Array>, sentBefore?: Promise<unknown>,
 ): Promise<void> {
-  if (files.size === 0) return;
-  await transaction.query(
+  await Promise.all([sentBefore, files.size === 0 ? undefined : transaction.query(
     `SELECT pg_advisory_xact_lock_shared($1::int, ${BLOB_LOCK_KEY}) FROM jsonb_array_elements_text($2::jsonb) AS address`,
     [BLOB_LOCK_NAMESPACE, JSON.stringify([...files.keys()].sort())],
-  );
+  )]);
   const all = [...files.values()];
   for (let start = 0; start < all.length; start += PUT_CHUNK) {
     const puts = await Promise.allSettled(all.slice(start, start + PUT_CHUNK).map(async (bytes) => blobStore.put(bytes)));
@@ -131,12 +132,13 @@ export async function removeUnnamedBlobs(input: {
 
 // The same for a write that ended. Its answer stands whatever happens here:
 // what this cannot remove is for the sweep. The line names no content.
-export async function removeUnnamedBlobsQuietly(input: Parameters<typeof removeUnnamedBlobs>[0]): Promise<void> {
+export async function removeUnnamedBlobsQuietly(input: Parameters<typeof removeUnnamedBlobs>[0]): Promise<readonly string[]> {
   try {
-    await removeUnnamedBlobs(input);
+    return await removeUnnamedBlobs(input);
   } catch (error) {
     const { name, code } = error as { name?: unknown; code?: unknown };
     process.stderr.write(`Mana file removal left to the sweep: ${String(name)}${typeof code === 'string' ? ` ${code}` : ''}\n`);
+    return [];
   }
 }
 

@@ -1,6 +1,6 @@
 // How fast and how well the search answers, on this machine.
 //
-//   node bench/search.mjs [--facts 256] [--rounds 3] [--store <folder>]
+//   node bench/search.mjs [--facts 256] [--rounds 3] [--store <folder>] [--model google|granite]
 //
 // It writes invented facts into a store of its own, asks 24 questions in the
 // words of the fact and 24 in other words, and each one four times in a round.
@@ -106,8 +106,9 @@ await inProcess(async (run) => {
   if (meaning !== undefined) {
     const from = performance.now();
     await run(() => app.memoryChangedMana(store));
-    let view = await run(() => app.meaningMana({ stateDirectory: store }));
-    while (view.state === 'on' && view.problem === undefined && view.ready + (view.unread ?? 0) < view.memories) {
+    const named = option('model', undefined);
+    let view = await run(() => app.meaningMana({ stateDirectory: store, ...(named === undefined ? {} : { use: named }) }));
+    while (view.state === 'on' && view.problem === undefined && (view.next !== undefined || view.ready + (view.unread ?? 0) < view.memories)) {
       await new Promise((done) => { setTimeout(done, 1_000); });
       view = await run(() => app.meaningMana({ stateDirectory: store }));
     }

@@ -9,7 +9,10 @@ import { ANSWER_STATUSES } from '../answer/generate.ts';
 // a validating client refuses it, and a hosted search row carries ranking and
 // interest fields that SearchResult does not name. A field is required only
 // when every path of the tool returns it and a caller acts on it. An optional
-// field names what a caller may read. Every other field passes unchanged, and
+// field names what a caller may read. sourceUrl of a search row is empty for a
+// memory (short-results.ts) and stays required: a client can hold this list for
+// days, and one that checks refuses a row that misses a field of its list.
+// Every other field passes unchanged, and
 // the structured content and its JSON text stay as the tool built them.
 
 const evidenceBlock = z.looseObject({ blockId: z.string(), text: z.string() });

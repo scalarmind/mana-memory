@@ -4,10 +4,11 @@ import { deriveArtifactIdentity, sha256Hex } from '../knowledge/artifact-identit
 import { evidenceBlocksForDocument, normalizeDocument } from '../knowledge/document.ts';
 import { checkContent, cleanTitle, TITLE_REFUSAL, titleFindings, type SecurityVerdict } from '../security/content-checks.ts';
 import type { NormalizedXArtifact } from '../source/x-normalize.ts';
+import { heldByImport } from '../security/quarantine.ts';
 import { removeUnnamedBlobsQuietly, storeBlobs, type CleanupDatabase } from '../storage/blob-cleanup.ts';
 import type { BlobStore } from '../storage/blob-store.ts';
 import {
-  appendEvent, lockTenantLedger, markArtifactsQuarantined, quarantineClosureArtifactIds,
+  appendEvent, lockTenantLedger, markArtifactsQuarantined, quarantineClosureArtifactIds, SentStatements,
 } from '../storage/repository.ts';
 import { planMayRefuseMemory, refuseMemoryPastPlan } from '../account/plan.ts';
 import { currentPolicyEpoch } from '../authorization/evaluation.ts';
@@ -46,14 +47,6 @@ export type NormalizedArtifact = Omit<NormalizedXArtifact, 'role' | 'contentType
     readonly classification: 'public' | 'internal' | 'confidential' | 'restricted';
     readonly source: 'default' | 'inherited' | 'requested' | 'detector';
   };
-  readonly sessionMessageRecord?: {
-    readonly sessionId: string;
-    readonly ordinal: number;
-    readonly role: 'user' | 'assistant' | 'tool_call' | 'tool_result';
-    readonly toolName: string | null;
-    readonly toolCallId: string | null;
-    readonly actorPrincipal: string;
-  };
   readonly memoryRecord?: {
     readonly memoryKey: string | null;
     readonly memoryType: 'event' | 'preference' | 'entity_state' | 'case';
@@ -65,10 +58,6 @@ export type NormalizedArtifact = Omit<NormalizedXArtifact, 'role' | 'contentType
     readonly validUntil: string | null;
     readonly priorArtifactId: string | null;
     readonly changeReason: string | null;
-    readonly initialState?: 'active' | 'proposed';
-    readonly extractionModel?: string | null;
-    readonly promptVersion?: string | null;
-    readonly confidence?: 'explicit' | 'low' | 'medium' | 'high';
   };
   readonly projectRecord?: {
     readonly recordKey: string;
@@ -121,6 +110,7 @@ async function attachArtifactScope(
   item: Prepared,
   artifactId: string,
   input: { readonly actorPrincipal: string; readonly actorAgent: string | null; readonly now: string },
+  sent: SentStatements,
 ): Promise<void> {
   const collectionIds = [...new Set(item.collectionIds ?? [])].sort();
   const segmentIds = [...new Set(item.accessSegmentIds ?? [])].sort();
@@ -130,33 +120,32 @@ async function attachArtifactScope(
   if (segmentIds.length > 20 || segmentIds.some((id) => !/^seg_[0-9a-f]{24}$/u.test(id))) {
     throw new Error('The artifact access scope is not valid.');
   }
-  if (collectionIds.length > 0) {
-    const available = await transaction.query<{ collection_id: string }>(
+  if (collectionIds.length === 0 && segmentIds.length === 0) return;
+  const [collections, segments, epoch] = await Promise.all([
+    collectionIds.length === 0 ? null : transaction.query<{ collection_id: string }>(
       'SELECT collection_id FROM canon.collection WHERE collection_id = ANY($1::text[]) AND archived_seq IS NULL',
       [collectionIds],
-    );
-    if (available.rows.length !== collectionIds.length) throw new Error('The artifact collection scope is not available.');
-  }
-  if (segmentIds.length > 0) {
-    const available = await transaction.query<{ segment_id: string }>(
+    ),
+    segmentIds.length === 0 ? null : transaction.query<{ segment_id: string }>(
       'SELECT segment_id FROM canon.access_segment WHERE segment_id = ANY($1::text[]) AND archived_seq IS NULL',
       [segmentIds],
-    );
-    if (available.rows.length !== segmentIds.length) throw new Error('The artifact access scope is not available.');
-  }
-  const epoch = await currentPolicyEpoch(transaction);
+    ),
+    currentPolicyEpoch(transaction),
+  ]);
+  if (collections !== null && collections.rows.length !== collectionIds.length) throw new Error('The artifact collection scope is not available.');
+  if (segments !== null && segments.rows.length !== segmentIds.length) throw new Error('The artifact access scope is not available.');
   for (const collectionId of collectionIds) {
     const event = await appendEvent(transaction, {
       type: 'collection_membership_added',
       payload: { collection_id: collectionId, artifact_id: artifactId },
       recordedAt: input.now, validFrom: input.now, actorPrincipal: input.actorPrincipal,
       actorAgent: input.actorAgent, policyEpoch: epoch,
-    });
-    await transaction.query(
+    }, sent);
+    sent.add(transaction.query(
       `INSERT INTO canon.collection_membership(collection_id, artifact_id, added_seq)
        VALUES ($1, $2, $3)`,
       [collectionId, artifactId, event.sequence],
-    );
+    ));
   }
   if (segmentIds.length > 0) {
     const event = await appendEvent(transaction, {
@@ -164,13 +153,13 @@ async function attachArtifactScope(
       payload: { artifact_id: artifactId, segment_ids: segmentIds },
       recordedAt: input.now, validFrom: input.now, actorPrincipal: input.actorPrincipal,
       actorAgent: input.actorAgent, policyEpoch: epoch,
-    });
+    }, sent);
     for (const segmentId of segmentIds) {
-      await transaction.query(
+      sent.add(transaction.query(
         `INSERT INTO canon.artifact_access_segment(artifact_id, segment_id, assigned_seq)
          VALUES ($1, $2, $3)`,
         [artifactId, segmentId, event.sequence],
-      );
+      ));
     }
   }
 }
@@ -485,7 +474,7 @@ export async function captureArtifacts(input: {
   // The same rule for a memory past the plan: it is refused before its bytes
   // are stored. The check under the ledger lock below decides.
   if (planMayRefuseMemory(input.now) && input.artifacts.some(({ memoryRecord: memory }) => memory !== undefined
-    && memory.priorArtifactId === null && (memory.initialState ?? 'active') === 'active')) {
+    && memory.priorArtifactId === null)) {
     await input.database.transaction(async (transaction) => refuseMemoryPastPlan(transaction, input.now));
   }
   const files = new Map<string, Uint8Array>();
@@ -515,34 +504,52 @@ async function captureInTransaction(
   input: Parameters<typeof captureArtifacts>[0], prepared: readonly Prepared[], files: ReadonlyMap<string, Uint8Array>,
 ): Promise<readonly CaptureOutcome[]> {
   return input.database.transaction(async (transaction) => {
+    const sent = new SentStatements();
+    try {
+      const outcomes = await captureAll(input, prepared, files, transaction, sent);
+      await input.beforeCommit?.(transaction, outcomes);
+      await sent.settled();
+      return outcomes;
+    } catch (error) {
+      throw await sent.cause(error);
+    }
+  });
+}
+
+async function captureAll(
+  input: Parameters<typeof captureArtifacts>[0], prepared: readonly Prepared[], files: ReadonlyMap<string, Uint8Array>,
+  transaction: DatabaseTransaction, sent: SentStatements,
+): Promise<readonly CaptureOutcome[]> {
     // The session tenant scopes identity v2. The same fail-closed fact
     // feeds the tenant_id column default; an unbound session refuses.
-    const boundTenant = await transaction.query<{ tenant: string | null }>(
+    const boundTenant = transaction.query<{ tenant: string | null }>(
       "SELECT NULLIF(current_setting('app.tenant_id', true), '') AS tenant",
-    );
-    const tenantId = boundTenant.rows[0]?.tenant ?? null;
-    if (tenantId === null) {
-      throw new Error('The capture transaction has no session tenant.');
-    }
+    ).then((bound) => {
+      const tenant = bound.rows[0]?.tenant ?? null;
+      if (tenant === null) throw new Error('The capture transaction has no session tenant.');
+      return tenant;
+    });
     // Before the ledger lock, so no other write of the tenant waits on the
     // blob store.
-    await storeBlobs(transaction, input.blobStore, files);
+    await storeBlobs(transaction, input.blobStore, files, boundTenant);
+    const tenantId = await boundTenant;
     // The ledger lock comes before the session row lock and the project
     // record row lock below, in the order of every writer that appends
-    // first (slice X1).
-    await lockTenantLedger(transaction);
+    // first (slice X1). The server takes it before it runs the reads below.
+    sent.add(lockTenantLedger(transaction));
     const outcomes: CaptureOutcome[] = [];
     const artifactByNativeId = new Map<string, { artifactId: string; createdSeq: bigint }>();
     for (const item of prepared) {
       if (item.projectRecord !== undefined && item.skillRecord !== undefined) {
         throw new Error('An artifact cannot be a project record and a skill version.');
       }
-      const identity = deriveArtifactIdentity({
+      let identity = deriveArtifactIdentity({
         blobSha256: item.blobSha256,
         bytes: item.byteCount,
         dedupe: item.dedupe,
         tenantId,
       });
+      const { dedupeHash } = identity;
       // The v1 form matches rows stored before the multi-tenant key move;
       // new rows always mint v2.
       const legacyIdentity = deriveArtifactIdentity({
@@ -557,32 +564,25 @@ async function captureInTransaction(
         && ((await currentSkill(transaction, item.skillRecord))?.skill_version_id ?? null) !== priorSkill) {
         throw new SkillKeyRace('The skill key holds another current version.');
       }
-      if (item.sessionMessageRecord !== undefined) {
-        const session = await transaction.query<{ status: string; actor_principal: string }>(
-          `SELECT status, actor_principal FROM canon.agent_session
-           WHERE session_id = $1 FOR UPDATE`, [item.sessionMessageRecord.sessionId],
-        );
-        if (session.rows[0]?.status !== 'open'
-          || session.rows[0]?.actor_principal !== item.sessionMessageRecord.actorPrincipal) {
-          throw new Error('The agent session is not available for a message.');
-        }
-        const next = await transaction.query<{ ordinal: number | null }>(
-          'SELECT max(ordinal) AS ordinal FROM canon.session_message WHERE session_id = $1',
-          [item.sessionMessageRecord.sessionId],
-        );
-        if (Number(next.rows[0]?.ordinal ?? -1) + 1 !== item.sessionMessageRecord.ordinal) {
-          throw new ConcurrentWrite('The agent session message order is not valid.');
-        }
-      }
-      const native = await transaction.query<{
-        artifact_id: string;
-        dedupe_hash: string;
-        security_status: 'CLEAN' | 'QUARANTINED';
-      }>(
-        `SELECT artifact_id, dedupe_hash, security_status FROM canon.source_record
-         WHERE connection_id = $1 AND source_native_id = $2`,
-        [input.connectionId, item.nativeId],
-      );
+      const [native, dedupe] = await Promise.all([
+        transaction.query<{
+          artifact_id: string;
+          dedupe_hash: string;
+          security_status: 'CLEAN' | 'QUARANTINED';
+        }>(
+          `SELECT artifact_id, dedupe_hash, security_status FROM canon.source_record
+           WHERE connection_id = $1 AND source_native_id = $2`,
+          [input.connectionId, item.nativeId],
+        ),
+        transaction.query<{
+          artifact_id: string; created_seq: number | bigint;
+          security_status: 'CLEAN' | 'QUARANTINED'; deleted: boolean;
+        }>(
+          `SELECT artifact_id, created_seq, security_status, deleted_seq IS NOT NULL AS deleted
+           FROM canon.artifact WHERE dedupe_hash IN ($1, $2)`,
+          [identity.dedupeHash, legacyIdentity.dedupeHash],
+        ),
+      ]);
       const nativeRow = native.rows[0];
       if (nativeRow !== undefined) {
         const outcome = nativeRow.dedupe_hash === identity.dedupeHash
@@ -665,16 +665,21 @@ async function captureInTransaction(
         continue;
       }
 
-      const dedupe = await transaction.query<{
-        artifact_id: string; created_seq: number | bigint;
-        security_status: 'CLEAN' | 'QUARANTINED'; deleted: boolean;
-      }>(
-        `SELECT artifact_id, created_seq, security_status, deleted_seq IS NOT NULL AS deleted
-         FROM canon.artifact WHERE dedupe_hash IN ($1, $2)`,
-        [identity.dedupeHash, legacyIdentity.dedupeHash],
-      );
       const dedupeRow = dedupe.rows[0];
-      if (dedupeRow !== undefined) {
+      // Issue #1570: a note that lost what the check refused from its properties,
+      // with the same text under them, matches its own held version. It becomes a record
+      // of its own, or it would stay held, and go when that version goes.
+      const repaired = dedupeRow?.security_status === 'QUARANTINED' && !quarantined
+        && item.nativeMetadata['content_kind'] === 'local_file' && (await transaction.query(
+        `SELECT 1 FROM canon.artifact artifact WHERE artifact.artifact_id = $1 AND ${heldByImport('artifact')}`,
+        [dedupeRow.artifact_id],
+      )).rows.length > 0;
+      if (repaired) {
+        identity = deriveArtifactIdentity({
+          blobSha256: item.blobSha256, bytes: item.byteCount, tenantId,
+          dedupe: { ...item.dedupe, authorId: `${item.dedupe.authorId}:${item.blobSha256}` },
+        });
+      } else if (dedupeRow !== undefined) {
         // Issue #306: a skill version or a project revision must not name an
         // artifact that nobody can read. A deleted match stays deleted
         // (Move 214); a quarantined match keeps the item quarantined. Other
@@ -755,8 +760,7 @@ async function captureInTransaction(
         ? await beginSkillVersion(transaction, item, identity.artifactId, input.actorAgent ?? null, input.now) : null;
       const event = projectRevision?.event ?? skillVersion?.event ?? await appendEvent(transaction, {
         type: quarantined ? 'resource_quarantined'
-          : item.sessionMessageRecord !== undefined ? 'session_message_recorded'
-            : item.memoryRecord === undefined ? 'artifact_published' : 'memory_recorded',
+          : item.memoryRecord === undefined ? 'artifact_published' : 'memory_recorded',
         payload: {
           artifact_id: identity.artifactId,
           connection_id: input.connectionId,
@@ -767,26 +771,19 @@ async function captureInTransaction(
             source_artifact_id: item.memoryRecord.sourceArtifactId,
             evidence_block_ids: item.memoryRecord.evidenceBlockIds,
           }),
-          ...(item.sessionMessageRecord === undefined ? {} : {
-            session_id: item.sessionMessageRecord.sessionId,
-            ordinal: item.sessionMessageRecord.ordinal,
-            role: item.sessionMessageRecord.role,
-            tool_name: item.sessionMessageRecord.toolName,
-            tool_call_id: item.sessionMessageRecord.toolCallId,
-          }),
         },
         recordedAt: input.now,
         validFrom: input.now,
         actorPrincipal: input.actorPrincipal,
         // The ledger names the agent of a new memory (Graph v1). A published
-        // artifact, a session message, and a quarantine keep no agent here.
-        actorAgent: !quarantined && item.sessionMessageRecord === undefined && item.memoryRecord !== undefined
+        // artifact and a quarantine keep no agent here.
+        actorAgent: !quarantined && item.memoryRecord !== undefined
           ? input.actorAgent ?? null : null,
         policyEpoch: 1n,
-      });
+      }, sent);
       const lifecycle = quarantined ? 'QUARANTINED' : 'PUBLISHED';
       const security = quarantined ? 'QUARANTINED' : 'CLEAN';
-      await transaction.query(
+      sent.add(transaction.query(
         `INSERT INTO canon.artifact(
           artifact_id, blob_sha256, bytes, dedupe_hash, connection_id, source_native_id,
           content_type, native_metadata, lifecycle_state, security_status, created_seq
@@ -796,20 +793,20 @@ async function captureInTransaction(
           input.connectionId, item.nativeId, item.contentType, item.nativeMetadata,
           lifecycle, security, event.sequence,
         ],
-      );
-      await transaction.query(
+      ));
+      sent.add(transaction.query(
         `INSERT INTO canon.source_record(
           connection_id, source_native_id, artifact_id, dedupe_hash, discovered_seq,
           security_status, security_findings, quarantined_seq,
           source_etag, source_last_modified, last_verified_at, source_status
         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
-        [input.connectionId, item.nativeId, identity.artifactId, identity.dedupeHash,
+        [input.connectionId, item.nativeId, identity.artifactId, dedupeHash,
           event.sequence, quarantined ? 'QUARANTINED' : 'CLEAN',
           verdict.findings.map((finding) => finding.code), quarantined ? event.sequence : null,
           item.sourceValidators?.etag ?? null, item.sourceValidators?.lastModified ?? null,
           item.sourceValidators?.verifiedAt ?? null,
           item.sourceValidators === undefined ? null : 'available'],
-      );
+      ));
       if (item.label !== undefined) {
         const labeled = await appendEvent(transaction, {
           type: 'artifact_labeled',
@@ -818,15 +815,15 @@ async function captureInTransaction(
           },
           recordedAt: input.now, validFrom: input.now,
           actorPrincipal: input.actorPrincipal, actorAgent: null, policyEpoch: 1n,
-        });
-        await transaction.query(
+        }, sent);
+        sent.add(transaction.query(
           `INSERT INTO canon.artifact_label(artifact_id, classification, floor_source, labeled_seq)
            VALUES ($1, $2, $3, $4)`,
           [identity.artifactId, item.label.classification, item.label.source, labeled.sequence],
-        );
+        ));
       }
       const document = normalizeDocument({ artifactId: identity.artifactId, ...item.documentInput });
-      await transaction.query(
+      sent.add(transaction.query(
         `INSERT INTO canon.document_version(
           document_id, artifact_id, title, body, source_url, author_id, author_name,
           created_at, language, links, created_seq
@@ -836,9 +833,9 @@ async function captureInTransaction(
           document.sourceUrl, document.authorId, document.authorName, document.createdAt,
           document.language, document.links, event.sequence,
         ],
-      );
+      ));
       for (const block of evidenceBlocksForDocument(document)) {
-        await transaction.query(
+        sent.add(transaction.query(
           `INSERT INTO canon.evidence_block(
             block_id, document_id, ordinal, kind, start_offset, end_offset, text,
             content_sha256, coordinate_unit, parser_version, created_seq
@@ -848,20 +845,20 @@ async function captureInTransaction(
             block.startOffset, block.endOffset, block.text, block.contentSha256,
             block.coordinateUnit, block.parserVersion, event.sequence,
           ],
-        );
+        ));
       }
-      await transaction.query(
+      sent.add(transaction.query(
         `INSERT INTO canon.provenance_edge(
           from_kind, from_id, to_kind, to_id, edge_type, created_seq
         ) VALUES ('source_connection', $1, 'artifact', $2, $3, $4)`,
         [input.connectionId, identity.artifactId, item.role, event.sequence],
-      );
-      await transaction.query(
+      ));
+      sent.add(transaction.query(
         `INSERT INTO canon.provenance_edge(
           from_kind, from_id, to_kind, to_id, edge_type, created_seq
         ) VALUES ('document_version', $1, 'artifact', $2, 'derives_from', $3)`,
         [document.documentId, identity.artifactId, event.sequence],
-      );
+      ));
       for (const relation of item.relations) {
         let target = artifactByNativeId.get(relation.targetNativeId);
         if (target === undefined) {
@@ -877,65 +874,62 @@ async function captureInTransaction(
         if (target === undefined) {
           throw new Error('The X relation target is absent from the capture transaction.');
         }
-        await transaction.query(
+        sent.add(transaction.query(
           `INSERT INTO canon.provenance_edge(
             from_kind, from_id, to_kind, to_id, edge_type, created_seq
           ) VALUES ('artifact', $1, 'artifact', $2, $3, $4)`,
           [identity.artifactId, target.artifactId, relation.type, event.sequence],
-        );
+        ));
       }
-      // A quarantined session message keeps the scope of its session too, so
-      // a later release cannot widen it past the segments the writer held.
-      if (!quarantined || item.sessionMessageRecord !== undefined) {
+      if (!quarantined) {
         await attachArtifactScope(transaction, item, identity.artifactId, {
           actorPrincipal: input.actorPrincipal,
           actorAgent: input.actorAgent ?? null,
           now: input.now,
-        });
+        }, sent);
       }
-      // A quarantined session message keeps its row and its provenance, so
-      // the session keeps its order and its tool-result origin. Every read
-      // and every memory write refuses the quarantined artifact itself.
-      if (item.sessionMessageRecord !== undefined) {
-        const messageId = `msg_${sha256Hex(`akh:session-message:v1:${event.hash}`).slice(0, 40)}`;
-        const message = item.sessionMessageRecord;
-        await transaction.query(
-          `INSERT INTO canon.session_message(
-            message_id, session_id, ordinal, role, artifact_id, tool_name,
-            tool_call_id, created_seq, created_at
-          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
-          [messageId, message.sessionId, message.ordinal, message.role,
-            identity.artifactId, message.toolName, message.toolCallId, event.sequence, input.now],
-        );
-        await transaction.query(
-          `INSERT INTO canon.provenance_edge(
-            from_kind, from_id, to_kind, to_id, edge_type, created_seq
-          ) VALUES ('session', $1, 'artifact', $2, 'contains', $3)`,
-          [message.sessionId, identity.artifactId, event.sequence],
-        );
-        if (message.role === 'tool_result' && message.toolCallId !== null) {
-          await transaction.query(
-            `INSERT INTO canon.provenance_edge(
-              from_kind, from_id, to_kind, to_id, edge_type, created_seq
-            ) VALUES ('tool_call', $1, 'artifact', $2, 'produced_by_tool_call', $3)`,
-            [message.toolCallId, identity.artifactId, event.sequence],
-          );
-        }
-      }
-      if (item.parentArtifactId !== undefined) {
-        const parent = await transaction.query<{ created_seq: number | bigint }>(
+      // The reads of the checks below, in the order of the checks. The ledger
+      // lock keeps their rows as they are until the checks are done.
+      const cited = quarantined ? undefined : item.memoryRecord;
+      const [parent, evidence, keyHolder, memberships] = await Promise.all([
+        item.parentArtifactId === undefined ? null : transaction.query<{ created_seq: number | bigint }>(
           'SELECT created_seq FROM canon.artifact WHERE artifact_id = $1 AND deleted_seq IS NULL',
           [item.parentArtifactId],
-        );
-        if (parent.rows[0] === undefined) {
+        ),
+        cited === undefined ? null : transaction.query<{ block_id: string }>(
+          `SELECT e.block_id FROM canon.evidence_block e
+           JOIN canon.document_version d ON d.document_id = e.document_id
+           JOIN canon.artifact a ON a.artifact_id = d.artifact_id
+           WHERE a.artifact_id = $1 AND a.lifecycle_state = 'PUBLISHED'
+             AND a.security_status <> 'QUARANTINED' AND a.deleted_seq IS NULL
+             AND e.block_id = ANY($2::text[])`,
+          [cited.sourceArtifactId, cited.evidenceBlockIds],
+        ),
+        cited === undefined || cited.memoryKey === null ? null : transaction.query<{ artifact_id: string }>(
+          `SELECT artifact_id FROM canon.memory_record
+           WHERE memory_key = $1 AND state = 'active'`, [cited.memoryKey],
+        ),
+        // A correction also keeps the collections of the record it corrects, as
+        // a project revision does: without them, a correction written with no
+        // collection takes the key out of a bound process for good (#805).
+        cited === undefined ? null : transaction.query<{ collection_id: string; artifact_id: string }>(
+          `SELECT DISTINCT ON (collection_id) collection_id, artifact_id FROM canon.collection_membership
+           WHERE artifact_id = ANY($1::text[]) AND removed_seq IS NULL
+           ORDER BY collection_id, (artifact_id = $2) DESC`,
+          [[cited.sourceArtifactId, ...(cited.priorArtifactId === null ? [] : [cited.priorArtifactId])],
+            cited.sourceArtifactId],
+        ),
+      ]);
+      if (item.parentArtifactId !== undefined) {
+        if (parent?.rows[0] === undefined) {
           throw new Error('The parent artifact is not available.');
         }
-        await transaction.query(
+        sent.add(transaction.query(
           `INSERT INTO canon.provenance_edge(
             from_kind, from_id, to_kind, to_id, edge_type, created_seq
           ) VALUES ('artifact', $1, 'artifact', $2, 'captured_from', $3)`,
           [identity.artifactId, item.parentArtifactId, event.sequence],
-        );
+        ));
       }
       if (skillVersion !== null) {
         await finishSkillVersion(transaction, item, identity.artifactId, skillVersion, input.now);
@@ -947,16 +941,7 @@ async function captureInTransaction(
           || new Set(memory.evidenceBlockIds).size !== memory.evidenceBlockIds.length) {
           throw new Error('The explicit memory evidence is not valid.');
         }
-        const evidence = await transaction.query<{ block_id: string }>(
-          `SELECT e.block_id FROM canon.evidence_block e
-           JOIN canon.document_version d ON d.document_id = e.document_id
-           JOIN canon.artifact a ON a.artifact_id = d.artifact_id
-           WHERE a.artifact_id = $1 AND a.lifecycle_state = 'PUBLISHED'
-             AND a.security_status <> 'QUARANTINED' AND a.deleted_seq IS NULL
-             AND e.block_id = ANY($2::text[])`,
-          [memory.sourceArtifactId, memory.evidenceBlockIds],
-        );
-        if (evidence.rows.length !== memory.evidenceBlockIds.length) {
+        if (evidence?.rows.length !== memory.evidenceBlockIds.length) {
           throw new Error('The explicit memory evidence is not valid.');
         }
         // Issue #139: the memory layer checks the source audience before this
@@ -966,21 +951,17 @@ async function captureInTransaction(
         if (item.label?.classification === 'restricted') {
           await refuseRestrictedSourceAudience(transaction, memory.sourceArtifactId);
         }
-        const initialState = memory.initialState ?? 'active';
-        if (memory.priorArtifactId === null && initialState === 'active') await refuseMemoryPastPlan(transaction, input.now);
+        if (memory.priorArtifactId === null) await refuseMemoryPastPlan(transaction, input.now);
         // Issue #500: the memory layer reads the key before this transaction,
         // so another writer can activate the key between. Under the ledger
         // lock the key holds at most the prior this write supersedes.
-        if (memory.memoryKey !== null && initialState === 'active') {
-          const holder = (await transaction.query<{ artifact_id: string }>(
-            `SELECT artifact_id FROM canon.memory_record
-             WHERE memory_key = $1 AND state = 'active'`, [memory.memoryKey],
-          )).rows[0];
+        if (memory.memoryKey !== null) {
+          const holder = keyHolder?.rows[0];
           if (holder !== undefined && holder.artifact_id !== memory.priorArtifactId) {
             throw new MemoryKeyRace('The memory key holds another active record.');
           }
         }
-        if (memory.priorArtifactId !== null && initialState === 'active') {
+        if (memory.priorArtifactId !== null) {
           const prior = await transaction.query<{
             state: string; creator_principal: string; deleted_seq: string | null; memory_key: string | null;
           }>(
@@ -1018,46 +999,36 @@ async function captureInTransaction(
             actorPrincipal: memory.creatorPrincipal,
             actorAgent: null,
             policyEpoch: 1n,
-          });
-          await transaction.query(
+          }, sent);
+          sent.add(transaction.query(
             `UPDATE canon.memory_record SET state = 'superseded'
              WHERE artifact_id = $1 AND state = 'active'`, [memory.priorArtifactId],
-          );
-          await transaction.query(
+          ));
+          sent.add(transaction.query(
             `INSERT INTO canon.memory_state_history(artifact_id, state, event_seq, reason)
              VALUES ($1, 'superseded', $2, $3)`,
             [memory.priorArtifactId, superseded.sequence, memory.changeReason],
-          );
+          ));
         }
-        await transaction.query(
+        sent.add(transaction.query(
           `INSERT INTO canon.memory_record(
             artifact_id, memory_type, state, source_artifact_id, evidence_block_ids,
-            extraction_model, prompt_version, creator_principal, observed_at,
+            creator_principal, observed_at,
             extracted_at, valid_from, valid_until, confidence, prior_artifact_id,
             change_reason, created_seq, memory_key
           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12,
-            $13, $14, $15, $16, $17)`,
-          [identity.artifactId, memory.memoryType, initialState, memory.sourceArtifactId,
-            memory.evidenceBlockIds, memory.extractionModel ?? null, memory.promptVersion ?? null,
+            $13, $14, $15)`,
+          [identity.artifactId, memory.memoryType, 'active', memory.sourceArtifactId,
+            memory.evidenceBlockIds,
             memory.creatorPrincipal, memory.observedAt, input.now, memory.validFrom,
-            memory.validUntil, memory.confidence ?? 'explicit', memory.priorArtifactId,
+            memory.validUntil, 'explicit', memory.priorArtifactId,
             memory.changeReason, event.sequence, memory.memoryKey],
-        );
-        await transaction.query(
+        ));
+        sent.add(transaction.query(
           `INSERT INTO canon.memory_state_history(artifact_id, state, event_seq)
-           VALUES ($1, $2, $3)`, [identity.artifactId, initialState, event.sequence],
-        );
-        // A correction also keeps the collections of the record it corrects, as
-        // a project revision does: without them, a correction written with no
-        // collection takes the key out of a bound process for good (#805).
-        const memberships = await transaction.query<{ collection_id: string; artifact_id: string }>(
-          `SELECT DISTINCT ON (collection_id) collection_id, artifact_id FROM canon.collection_membership
-           WHERE artifact_id = ANY($1::text[]) AND removed_seq IS NULL
-           ORDER BY collection_id, (artifact_id = $2) DESC`,
-          [[memory.sourceArtifactId, ...(memory.priorArtifactId === null ? [] : [memory.priorArtifactId])],
-            memory.sourceArtifactId],
-        );
-        for (const membership of memberships.rows) {
+           VALUES ($1, $2, $3)`, [identity.artifactId, 'active', event.sequence],
+        ));
+        for (const membership of memberships?.rows ?? []) {
           const membershipEvent = await appendEvent(transaction, {
             type: 'collection_membership_added',
             payload: {
@@ -1070,12 +1041,12 @@ async function captureInTransaction(
             actorPrincipal: memory.creatorPrincipal,
             actorAgent: null,
             policyEpoch: 1n,
-          });
-          await transaction.query(
+          }, sent);
+          sent.add(transaction.query(
             `INSERT INTO canon.collection_membership(collection_id, artifact_id, added_seq)
              VALUES ($1, $2, $3)`,
             [membership.collection_id, identity.artifactId, membershipEvent.sequence],
-          );
+          ));
         }
       }
       if (projectRevision !== null) {
@@ -1088,9 +1059,7 @@ async function captureInTransaction(
         artifactId: identity.artifactId,
       });
     }
-    await input.beforeCommit?.(transaction, outcomes);
     return outcomes;
-  });
 }
 
 export async function captureXArtifacts(input: {

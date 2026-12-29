@@ -6,11 +6,13 @@ COPY package.json package-lock.json ./
 # ONNX Runtime ships many builds; Mana Memory uses the two files that stay.
 RUN npm ci --omit=dev --ignore-scripts && npm cache clean --force \
   && find node_modules/onnxruntime-web/dist -type f ! -name ort.wasm.bundle.min.mjs ! -name ort-wasm-simd-threaded.wasm -delete
-# The model of the search by meaning (87 MB), from one pinned revision with its
-# SHA-256. Without a network here the image still builds, and the search uses words.
+# The two models of the search by meaning, each from one pinned revision with its
+# SHA-256: the one of Google (207 MB, huggingface.co/onnx-community) for a new store,
+# and Granite (87 MB, huggingface.co/tooape) for a store that has it and for a small
+# machine. Without a network here the image still builds, and the search uses words.
 COPY src/local/meaning-model.ts ./fetch/local/
 COPY src/model ./fetch/model
-RUN node -e "import('/app/fetch/local/meaning-model.ts').then((m)=>m.fetchModel('/app/models/'+m.BUILT_IN_MODEL.folder)).catch((e)=>{if(/not the expected/.test(e.message))throw e;console.error('The model was not fetched: '+e.message+' Later: mana meaning get')})" && rm -r fetch
+RUN node -e "import('/app/fetch/local/meaning-model.ts').then(async(m)=>{for(const one of Object.values(m.BUILT_IN_MODELS))await m.fetchModel('/app/models/'+one.folder,fetch,one.files,one.source)}).catch((e)=>{if(/not the expected/.test(e.message))throw e;console.error('The model was not fetched: '+e.message+' Later: mana meaning get')})" && rm -r fetch
 COPY src ./src
 COPY LICENSE.md README.md ./
 COPY licenses ./licenses

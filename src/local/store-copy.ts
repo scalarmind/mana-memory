@@ -7,18 +7,22 @@ import { spawn, type StdioOptions } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { constants, type Dirent } from 'node:fs';
-import { chmod, cp, lstat, mkdir, open, readdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { chmod, cp, lstat, mkdir, open, readdir, readFile, realpath, rename, rm, statfs, writeFile } from 'node:fs/promises';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { shellWord } from '../mcp/connect-prompt.ts';
 import { unknownMigrationIds, withStoreLocked } from '../storage/database.ts';
 import { CANONICAL_MIGRATIONS } from '../storage/migrations.ts';
 import { assertPrivateStateDirectory } from '../storage/state-directory.ts';
+import { readAgents, type LocalAgent } from './agents.ts';
 
 export type StoreCopyResult = { readonly ok: boolean; readonly lines: readonly string[] };
 
-// What the copy holds: when it was made, the migrations of its store, and the
+// What a store holds: its migrations, and the last event of its ledger, which each
+// change of a memory or of an agent moves and no migration does.
+type StoreState = { readonly applied: readonly string[]; readonly head: string | null };
+// What the copy holds: when it was made, the state of its store, and the
 // last migration of the version that it was made for.
-type CopyNote = { readonly at: string; readonly applied: readonly string[]; readonly for: string };
+type CopyNote = Omit<StoreState, 'head'> & { readonly at: string; readonly for: string; readonly head?: string | null };
 
 const LOCK = 'pglite.mana.lock';
 // The folder of a restore that runs. No person gives a folder such a name.
@@ -31,8 +35,8 @@ const present = async (path: string): Promise<boolean> => lstat(path).then(() =>
   throw error;
 });
 
-// The migrations that a store has, read with no change to it. The caller holds its lock.
-async function appliedIn(store: string): Promise<readonly string[]> {
+// The state of a store, read with no change to it. The caller holds its lock.
+async function stateIn(store: string): Promise<StoreState> {
   const folder = join(store, 'pglite');
   // PGlite would make a new database in a folder that has none.
   if (!await present(join(folder, 'PG_VERSION'))) throw new Error(`There is no Mana Memory database in ${folder}.`);
@@ -40,12 +44,15 @@ async function appliedIn(store: string): Promise<readonly string[]> {
   const database = new PGlite(folder);
   try {
     await database.waitReady;
-    return (await database.query<{ readonly id: string }>('SELECT id FROM canon.schema_migration ORDER BY id')).rows.map((row) => row.id);
+    const applied = (await database.query<{ readonly id: string }>('SELECT id FROM canon.schema_migration ORDER BY id')).rows.map((row) => row.id);
+    const last = await database.query<{ readonly hash: string }>('SELECT hash FROM canon.event ORDER BY seq DESC LIMIT 1');
+    return { applied, head: last.rows[0]?.hash ?? null };
   } finally {
     await database.close();
   }
 }
 
+const appliedIn = async (store: string): Promise<readonly string[]> => (await stateIn(store)).applied;
 const isCurrent = (applied: readonly string[]): boolean => KNOWN.every((id) => applied.includes(id));
 const same = (one: readonly string[], other: readonly string[]): boolean => one.join('\n') === other.join('\n');
 
@@ -186,13 +193,36 @@ async function discard(unpacked: string): Promise<boolean> {
   return unlock(unpacked).then(async () => rm(unpacked, { recursive: true, force: true })).then(() => true, () => false);
 }
 
+// A damaged agents file must not stop a restore, so it counts as unknown.
+const agentsIn = async (store: string): Promise<readonly LocalAgent[] | undefined> => readAgents(store).catch(() => undefined);
+
+// A restore brings back the agents of the backup, also one that was removed
+// after it. The grant tells, not the name: an agent that was removed and added
+// again has a new grant, and the backup holds its old token. After the way back, the
+// command has to wait for the earlier version: this one would upgrade the store again.
+function revivedWarning(before: readonly LocalAgent[] | undefined, restored: readonly LocalAgent[] | undefined, removeCommand: (name: string) => string, earlier = false): readonly string[] {
+  if (restored === undefined) return ['The agents file of the backup is not valid, so its agents are not named.'];
+  const held = new Set(before?.map((agent) => agent.grantId));
+  const revived = restored.filter((agent) => !held.has(agent.grantId));
+  if (revived.length === 0) return [];
+  const remove = earlier ? 'Go back to the earlier version first (docs/upgrade.md): this version would upgrade the store again. Then, to remove one:' : undefined;
+  return [
+    before === undefined
+      ? 'There was nothing to compare the agents with. The tokens in the backup can open the store again.'
+      : 'These agents were not in the store that you had, and they have access again.',
+    remove ?? 'To remove one:',
+    ...revived.map((agent) => `  ${removeCommand(agent.name)}`),
+  ];
+}
+
 // Puts the store of a backup in place: from `file`, or from standard input. The
 // store that is there stays until the one of the file is whole and opens, and then
 // it moves aside. The folder in the file has the name of the store that it came
 // from (".mana-memory", or "store" with Docker), and any name is good.
-export async function restoreStore(stateDirectory: string, file?: string): Promise<readonly string[]> {
+export async function restoreStore(stateDirectory: string, removeCommand: (name: string) => string, file?: string): Promise<readonly string[]> {
   const places = await placesOf(stateDirectory);
-  const putIn = async (aside?: string): Promise<readonly string[]> => {
+  const putIn = async (before?: readonly LocalAgent[], aside?: string): Promise<readonly string[]> => {
+    let restored: readonly LocalAgent[] | undefined;
     await mkdir(places.copies, { recursive: true, mode: 0o700 });
     const part = join(places.copies, `unfinished-restore-${randomUUID()}`);
     await mkdir(part, { mode: 0o700 });
@@ -212,6 +242,7 @@ export async function restoreStore(stateDirectory: string, file?: string): Promi
       for (const entry of await readdir(store)) if (entry.startsWith(LOCK)) await rm(join(store, entry), { force: true });
       const [unknown] = unknownMigrationIds(await appliedIn(store), CANONICAL_MIGRATIONS);
       if (unknown !== undefined) throw new Error(`This backup is of a newer version of Mana Memory, and this version cannot open it (${unknown}). Install the newer version, then restore the backup with it.`);
+      restored = await agentsIn(store);
       if (aside !== undefined) await rename(places.root, aside);
       try {
         await rename(store, places.root);
@@ -224,7 +255,7 @@ export async function restoreStore(stateDirectory: string, file?: string): Promi
       throw new Error(`${error instanceof Error ? error.message : 'The restore failed.'} What was unpacked could not be deleted. Delete it: ${part}`, { cause: error });
     }
     await discard(part);
-    return ['The store of the backup is in place.', ...aside === undefined ? [] : [`The store that you had until now is in ${aside}.`]];
+    return ['The store of the backup is in place.', ...aside === undefined ? [] : [`The store that you had until now is in ${aside}.`], ...revivedWarning(before, restored, removeCommand)];
   };
   if (!await present(places.root)) return putIn();
   await refuseLinkedStore(stateDirectory);
@@ -232,6 +263,7 @@ export async function restoreStore(stateDirectory: string, file?: string): Promi
   return withStoreLocked(join(places.root, 'pglite'), async () => {
     // A link that leads to a place beside the store leads nowhere from the folder aside.
     await storeNames(places.root);
+    const before = await agentsIn(places.root);
     // A restore that was killed left all the texts there. Only one with this lock can end well.
     const left: string[] = [];
     for (const entry of await readdir(places.copies, { withFileTypes: true }).catch(() => [])) {
@@ -239,46 +271,107 @@ export async function restoreStore(stateDirectory: string, file?: string): Promi
       const folder = join(places.copies, entry.name);
       if (!await discard(folder)) left.push(`An earlier restore that did not end left a folder that could not be deleted. Delete it: ${folder}`);
     }
-    const lines = [...await putIn(places.aside), ...left];
+    const lines = [...await putIn(before, places.aside), ...left];
     for (const name of await readdir(places.aside)) if (name.startsWith(LOCK)) await rm(join(places.aside, name), { force: true });
     return lines;
   });
+}
+
+// The room that stays free after a copy: the database refuses to write under 64 MB,
+// and an upgrade writes.
+const ROOM_AFTER_COPY = 256 * 1_024 * 1_024;
+const megabytes = (bytes: number): number => Math.ceil(bytes / 1_024 / 1_024);
+
+// Asked before the first byte: a server that starts again and again must not fill
+// the disk each time. A Mac can copy without using room, and this does not count on it.
+async function assertRoomForCopy(root: string): Promise<void> {
+  const disk = await statfs(root).catch(() => undefined);
+  // A file system that does not say its size is not judged.
+  if (disk === undefined || disk.blocks === 0) return;
+  let size = 0;
+  for (const entry of await readdir(root, { recursive: true, withFileTypes: true })) {
+    // A refused command makes a file of the lock and deletes it at once.
+    if (!entry.isFile() || entry.name.startsWith(LOCK)) continue;
+    const file = await lstat(join(entry.parentPath, entry.name));
+    size += Math.max(file.size, file.blocks * 512);
+  }
+  const left = disk.bavail * disk.bsize;
+  if (left >= size + ROOM_AFTER_COPY) return;
+  throw Object.assign(new Error(`the copy needs ${megabytes(size + ROOM_AFTER_COPY)} MB of free space, and ${megabytes(left)} MB are free`), { code: 'ENOSPC' });
+}
+
+// Makes the copy and gives it its name when it is whole. An earlier copy moves aside.
+async function makeCopy(places: Awaited<ReturnType<typeof placesOf>>, state: StoreState): Promise<readonly string[]> {
+  // What a killed copy left takes the room of this one.
+  await rm(join(places.copies, 'unfinished'), { recursive: true, force: true });
+  await assertRoomForCopy(places.root);
+  const part = await copyFolder(places.root, places.copies);
+  const made: CopyNote = { at: new Date().toISOString(), ...state, for: THIS_VERSION };
+  // On the disk before the copy has its name: a note cut by a power failure would stop each start.
+  await writeFile(join(part, 'copy.json'), `${JSON.stringify(made, null, 2)}\n`, { mode: 0o600, flush: true });
+  const older = await present(places.copy);
+  if (older) await rename(places.copy, places.aside);
+  await rename(part, places.copy);
+  return older ? [`The copy that was there is now ${places.aside}.`] : [];
+}
+
+// An upgrade of the store of this copy that began and did not end: the store has
+// more migrations than the copy, and nothing else happened to it since.
+const isHalfway = (note: CopyNote, state: StoreState): boolean => note.for === THIS_VERSION && !same(note.applied, state.applied)
+  && (note.head === undefined || note.head === state.head) && note.applied.every((id) => state.applied.includes(id));
+
+// The server and each command run this before the first migration of an older store
+// (storage/before-upgrade.ts). The caller holds the lock. A person who took the new
+// version without docs/upgrade.md has a way back too. A start that ended after the
+// copy, or a `store copy` just before, leaves a copy of this very store: it stays.
+// When there is no copy, there is no upgrade.
+export async function copyBeforeUpgrade(root: string): Promise<string> {
+  const places = await placesOf(root);
+  const after = 'An earlier version cannot open the store after this upgrade. "store back" puts the copy back: docs/upgrade.md. Delete the copy when all is well.';
+  try {
+    const state = await stateIn(places.root);
+    const note = await readNote(places);
+    if (note !== undefined && (isHalfway(note, state) || (note.for === THIS_VERSION && note.head === state.head && same(note.applied, state.applied)))) {
+      return `This version upgrades the store. The copy from before is in ${places.copy} (${note.at}). ${after}`;
+    }
+    const moved = await makeCopy(places, state);
+    return [`This version upgrades the store. First it copied the store to ${places.copy}.`, ...moved, after].join(' ');
+  } catch (error) {
+    const reason = (error instanceof Error ? error.message : 'unknown error').replace(/\.$/u, '');
+    throw Object.assign(new Error(`The store was not upgraded, and nothing in it was changed. This version first copies the store to ${places.copies}, and that failed: ${reason}. `
+      + 'Free some space, or give this user the right to write there, and start again.', { cause: error }), { code: (error as { code?: unknown }).code });
+  }
 }
 
 export async function copyStore(stateDirectory: string): Promise<StoreCopyResult> {
   await assertPrivateStateDirectory(stateDirectory);
   const places = await placesOf(stateDirectory);
   return withStoreLocked(join(places.root, 'pglite'), async () => {
-    const applied = await appliedIn(places.root);
+    const state = await stateIn(places.root);
     const note = await readNote(places);
     const stays = note === undefined ? [] : [`The copy from before the upgrade stays as it is: ${places.copy} (${note.at}).`];
-    if (isCurrent(applied)) return { ok: true, lines: ['This version already opened the store, so there is nothing to copy.', ...stays] };
+    if (isCurrent(state.applied)) return { ok: true, lines: ['This version already opened the store, so there is nothing to copy.', ...stays] };
     // An upgrade that stopped halfway: the copy is the only store of the earlier version.
-    if (note !== undefined && note.for === THIS_VERSION && !same(note.applied, applied)) {
+    if (note !== undefined && isHalfway(note, state)) {
       return { ok: true, lines: ['An upgrade of this store began and did not end.', ...stays, 'Go on with the upgrade.'] };
     }
-    const part = await copyFolder(places.root, places.copies);
-    const made: CopyNote = { at: new Date().toISOString(), applied, for: THIS_VERSION };
-    await writeFile(join(part, 'copy.json'), `${JSON.stringify(made, null, 2)}\n`, { mode: 0o600 });
-    const older = await present(places.copy);
-    if (older) await rename(places.copy, places.aside);
-    await rename(part, places.copy);
-    return { ok: true, lines: [
-      `The store is copied to ${places.copy}.`, ...older ? [`The copy that was there is now ${places.aside}.`] : [], 'Go on with the upgrade.',
-    ] };
+    const moved = await makeCopy(places, state);
+    return { ok: true, lines: [`The store is copied to ${places.copy}.`, ...moved, 'Go on with the upgrade.'] };
   });
 }
 
-export async function putStoreBack(stateDirectory: string): Promise<StoreCopyResult> {
+export async function putStoreBack(stateDirectory: string, removeCommand: (name: string) => string): Promise<StoreCopyResult> {
   const places = await placesOf(stateDirectory);
   const note = await readNote(places);
   // The copy stays too: a new version that opens the store once more changes it again.
   const back = async (from: CopyNote, aside?: string): Promise<readonly string[]> => {
+    // An agent that was removed after the upgrade is in the copy, with its token.
+    const before = aside === undefined ? undefined : await agentsIn(places.root);
     const part = await copyFolder(places.held, places.copies);
     if (aside !== undefined) await rename(places.root, aside);
     await rename(join(part, 'store'), places.root);
     await rm(part, { recursive: true, force: true });
-    return [`The store from before the upgrade is back (${from.at}).`];
+    return [`The store from before the upgrade is back (${from.at}).`, ...revivedWarning(before, await agentsIn(places.root), removeCommand, true)];
   };
   // A way back that stopped between its two moves.
   if (note !== undefined && !await present(places.root)) return { ok: true, lines: await back(note) };

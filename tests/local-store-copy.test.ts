@@ -1,18 +1,39 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { access, chmod, cp, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import promises, { access, chmod, cp, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { gzipSync } from 'node:zlib';
 import { PGlite } from '@electric-sql/pglite';
+import { vector } from '@electric-sql/pglite-pgvector';
 import { main } from '../src/cli.ts';
+import { applyMigrations, LOCAL_TENANT_ID } from '../src/storage/database.ts';
 import { CANONICAL_MIGRATIONS } from '../src/storage/migrations.ts';
 
 const NEWEST = CANONICAL_MIGRATIONS.slice(-2).map((migration) => migration.id) as [string, string];
 const exists = async (path: string) => access(path).then(() => true, () => false);
+
+async function sqlOf(folder: string, text: string): Promise<readonly string[]> {
+  const database = new PGlite(join(folder, 'pglite'));
+  try { return (await database.query<{ text: string }>(text)).rows.map((row) => row.text); } finally { await database.close(); }
+}
+const appliedOf = async (folder: string) => sqlOf(folder, 'SELECT id AS text FROM canon.schema_migration ORDER BY id');
+// Runs the migrations but the last `left` ones, as an earlier version did.
+async function migrate(folder: string, left: number): Promise<void> {
+  const database = new PGlite(join(folder, 'pglite'), { extensions: { vector } });
+  try {
+    await database.query("SELECT set_config('app.tenant_id', $1, false)", [LOCAL_TENANT_ID]);
+    await applyMigrations(database, CANONICAL_MIGRATIONS.slice(0, -left));
+  } finally { await database.close(); }
+}
+// One more event of the ledger, as each stored memory writes. The first tests only write in a table of their own.
+const addEvent = async (folder: string, seq: number) => sqlOf(folder, `INSERT INTO canon.event
+  (tenant_id, seq, type, payload, recorded_at, valid_from, actor_principal, policy_epoch, canonical_form_version, prev_hash, hash)
+  VALUES ('${LOCAL_TENANT_ID}', ${seq}, 'artifact_added', '{}', now(), now(), 'person:local', 1, 1, ${seq === 1 ? 'NULL' : `'${String(seq - 1).repeat(64)}'`}, '${String(seq).repeat(64)}')`);
 
 // A store of an earlier version is one that lacks the newest migrations. The
 // test reads and writes it beside the CLI, which would apply them.
@@ -548,4 +569,251 @@ test('A file that is not a backup says so, writes nothing outside, and stops no 
     assert.ok(went.text.endsWith(`Delete it: ${left}`), went.text);
   }
   assert.deepEqual(await keysOf(run), ['note/one']);
+});
+
+test('A restore names each agent that it gives access again, with the command that removes it.', async (t) => {
+  const { store, run, upgrade } = await olderStore(t);
+  await upgrade(...NEWEST);
+  const added: string[] = [];
+  for (const name of ['codex', 'kept', 'renewed']) added.push((await run('agent', 'add', name)).text);
+  const file = join(store, '..', 'mana.tgz');
+  assert.equal((await run('store', 'backup', file)).code, 0);
+  const hashes = (JSON.parse(await readFile(join(store, 'agents.json'), 'utf8')) as { agents: { tokenSha256: string }[] }).agents.map((agent) => agent.tokenSha256);
+  assert.equal((await run('agent', 'remove', 'codex')).code, 0);
+  // The same name with a new grant: the restore brings back the old token.
+  assert.equal((await run('agent', 'remove', 'renewed')).code, 0);
+  assert.equal((await run('agent', 'add', 'renewed')).code, 0);
+  const back = await run('store', 'restore', file);
+  assert.equal(back.code, 0, back.text);
+  assert.match(back.text, /not in the store that you had, and they have access again/u);
+  const commands = back.text.split('\n').filter((line) => line.includes(' agent remove '));
+  assert.equal(commands.length, 2, back.text);
+  assert.match(commands[0] as string, /^ {2}node \S+cli\.ts agent remove codex --state \S+\/store$/u);
+  assert.match(commands[1] as string, / agent remove renewed /u);
+  assert.doesNotMatch(back.text, /kept|mana_memory_/u);
+  const tokens = added.join('\n').match(/mana_memory_[\w-]+/gu) ?? [];
+  assert.equal(tokens.length, 3);
+  for (const secret of [...tokens, ...hashes]) assert.ok(!back.text.includes(secret));
+  // The printed command does what it says.
+  const removed = await once(spawn('sh', ['-c', commands[0] as string], { stdio: 'ignore' }), 'close') as [number | null];
+  assert.equal(removed[0], 0);
+  assert.doesNotMatch((await run('agent', 'list')).text, /codex/u);
+  // The same agents in both stores: nothing to warn about.
+  assert.equal((await run('store', 'backup', file)).code, 0);
+  const same = await run('store', 'restore', file);
+  assert.equal(same.code, 0, same.text);
+  assert.doesNotMatch(same.text, /agent/u);
+});
+
+test('The way back names each agent that it gives access again, with the command that removes it.', async (t) => {
+  const { store, run, upgrade } = await olderStore(t);
+  await upgrade(...NEWEST);
+  for (const name of ['codex', 'kept']) assert.equal((await run('agent', 'add', name)).code, 0);
+  const file = JSON.parse(await readFile(join(store, 'agents.json'), 'utf8')) as { version: number; agents: { name: string }[] };
+  const all = file.agents;
+  assert.equal(all.length, 2);
+  const older = await olderStore(t);
+  await writeFile(join(older.store, 'agents.json'), JSON.stringify(file), { mode: 0o600 });
+  assert.equal((await older.run('store', 'copy')).code, 0);
+  await older.upgrade(...NEWEST);
+  await writeFile(join(older.store, 'agents.json'), JSON.stringify({ ...file, agents: all.filter((agent) => agent.name === 'kept') }), { mode: 0o600 });
+  const back = await older.run('store', 'back');
+  assert.equal(back.code, 0, back.text);
+  assert.match(back.text, /not in the store that you had, and they have access again/u);
+  const commands = back.text.split('\n').filter((line) => line.includes(' agent remove '));
+  assert.equal(commands.length, 1, back.text);
+  assert.match(commands[0] as string, /^ {2}node \S+cli\.ts agent remove codex --state \S+\/store$/u);
+  // Run by this version, the command would upgrade the store again.
+  assert.ok(back.text.indexOf('Go back to the earlier version first') > 0 && back.text.indexOf('Go back to the earlier version first') < back.text.indexOf(commands[0] as string));
+  // With Docker, a form that the container of each earlier version knows.
+  await older.upgrade(...NEWEST);
+  await writeFile(join(older.store, 'agents.json'), JSON.stringify({ ...file, agents: all.filter((agent) => agent.name === 'kept') }), { mode: 0o600 });
+  const lines: string[] = [];
+  assert.equal(await main(['store', 'back', '--state', older.store], { MANA_IN_CONTAINER: '1' }, { log: (line: string) => void lines.push(line), error: (line: string) => void lines.push(line) }), 0);
+  assert.ok(lines.includes('  docker compose stop && docker compose run --rm mana agent remove codex && docker compose up -d'), lines.join('\n'));
+  // The same agents in both stores: nothing to warn about.
+  await older.upgrade(...NEWEST);
+  const same = await older.run('store', 'back');
+  assert.equal(same.code, 0, same.text);
+  assert.doesNotMatch(same.text, /agent/u);
+});
+
+test('With no agents to compare with, a restore names each agent of the backup.', async (t) => {
+  const { store, run, upgrade } = await olderStore(t);
+  await upgrade(...NEWEST);
+  assert.equal((await run('agent', 'add', 'codex')).code, 0);
+  const file = join(store, '..', 'mana.tgz');
+  assert.equal((await run('store', 'backup', file)).code, 0);
+  const restore = async (state: string, environment: Readonly<Record<string, string>> = {}) => {
+    const lines: string[] = [];
+    const say = (line: string) => { lines.push(line); };
+    const code = await main(['store', 'restore', file, '--state', state], environment, { log: say, error: say });
+    const text = lines.join('\n');
+    assert.equal(code, 0, text);
+    return text;
+  };
+  const nothing = /nothing to compare[\s\S]*tokens in the backup can open the store again[\s\S]*agent remove codex/u;
+  // No store yet, in a folder whose name needs quotes.
+  const other = join(store, '..', 'new store');
+  const fresh = await restore(other);
+  assert.match(fresh, nothing);
+  assert.ok(fresh.endsWith(`agent remove codex --state '${other}'`), fresh);
+  // The agents file of the store that is there is damaged, and that must not stop the restore.
+  await writeFile(join(store, 'agents.json'), 'damaged');
+  assert.match(await restore(store), nothing);
+  const contained = await restore(join(store, '..', 'contained'), { MANA_IN_CONTAINER: '1' });
+  assert.ok(contained.endsWith('\n  docker compose exec mana mana agent remove codex'), contained);
+  // A backup of a store with a damaged agents file is put back too, and says why no agent is named.
+  await writeFile(join(store, 'agents.json'), 'damaged');
+  assert.equal((await run('store', 'backup', file)).code, 0);
+  assert.match(await restore(store), /agents file of the backup is not valid/u);
+});
+
+// A store that an earlier version really made: the migrations of this one did not run on it.
+// A command opens a store as the server does, so each command here is a start.
+async function realOlderStore(t: TestContext) {
+  const held = await olderStore(t);
+  await rm(join(held.store, 'pglite'), { recursive: true });
+  await migrate(held.store, NEWEST.length);
+  await sqlOf(held.store, 'CREATE TABLE note (text text)');
+  await held.note('before');
+  await addEvent(held.store, 1);
+  await writeFile(join(held.store, 'blobs', 'text'), 'The first note.');
+  const waiting = async (folder = held.store) => NEWEST.length - (await appliedOf(folder)).filter((id) => NEWEST.includes(id)).length;
+  assert.equal(await waiting(), NEWEST.length);
+  return { ...held, waiting, start: async () => runAlone('memory', 'list', '--state', held.store) };
+}
+
+test('The first start on an older store copies it, and a later start does not.', async (t) => {
+  const { store, copies, copy, run, notes, asides, start, waiting } = await realOlderStore(t);
+  const first = await start();
+  assert.equal(first.code, 0, first.text);
+  assert.equal(first.text.split('\n').filter((line) => line !== '').length, 1, 'one line');
+  assert.ok(first.text.startsWith(`This version upgrades the store. First it copied the store to ${copy}. `), first.text);
+  assert.equal(await waiting(), 0, 'the store is upgraded');
+  assert.equal((await stat(copies)).mode & 0o777, 0o700);
+  assert.equal((await stat(join(copy, 'store'))).mode & 0o777, 0o700);
+  assert.equal(await waiting(join(copy, 'store')), NEWEST.length, 'the earlier version knows each migration of the copy');
+  assert.deepEqual(await notes(join(copy, 'store')), ['before']);
+  assert.equal(await readFile(join(copy, 'store', 'blobs', 'text'), 'utf8'), 'The first note.');
+  assert.deepEqual((await readdir(join(copy, 'store'))).filter((name) => name.includes('lock')), []);
+  const second = await start();
+  assert.deepEqual(second, { code: 0, text: '' });
+  assert.deepEqual(await readdir(copies), ['before-upgrade']);
+  // The way back, one more memory in the earlier version, and the new version again.
+  assert.equal((await run('store', 'back')).code, 0);
+  assert.equal(await waiting(), NEWEST.length);
+  await sqlOf(store, "INSERT INTO note VALUES ('later')");
+  await addEvent(store, 2);
+  const third = await start();
+  assert.equal(third.code, 0, third.text);
+  assert.deepEqual(await notes(join(copy, 'store')), ['before', 'later'], 'the store changed, so it has a new copy');
+  const [, earlier] = await asides();
+  assert.ok(third.text.includes(`The copy that was there is now ${earlier}.`), third.text);
+});
+
+test('A new store has no copy, also after its next start.', async (t) => {
+  const { store, copies } = await olderStore(t);
+  const fresh = join(store, '..', 'fresh');
+  for (const args of [['init'], ['memory', 'list'], ['memory', 'list']]) {
+    const { code, text } = await runAlone(...args, '--state', fresh);
+    assert.equal(code, 0, text);
+    assert.doesNotMatch(text, /upgrade/u);
+  }
+  assert.equal(await exists(`${fresh}-copies`), false);
+  assert.equal(await exists(copies), false);
+});
+
+test('A start that ended after the copy, or between two migrations, keeps that copy and goes on.', async (t) => {
+  const { store, copies, copy, run, notes, start, waiting } = await realOlderStore(t);
+  // The person ran "store copy" first, as docs/upgrade.md says. Its copy is the one of the upgrade.
+  assert.equal((await run('store', 'copy')).code, 0);
+  const made = await readFile(join(copy, 'copy.json'), 'utf8');
+  for (const left of [NEWEST.length, 1]) {
+    if (left < NEWEST.length) {
+      assert.equal((await run('store', 'back')).code, 0);
+      await migrate(store, left);
+    }
+    assert.equal(await waiting(), left);
+    const began = await start();
+    assert.equal(began.code, 0, began.text);
+    assert.ok(began.text.startsWith(`This version upgrades the store. The copy from before is in ${copy} (`), began.text);
+    assert.equal(await waiting(), 0);
+    assert.equal(await readFile(join(copy, 'copy.json'), 'utf8'), made);
+  }
+  assert.equal(await waiting(join(copy, 'store')), NEWEST.length);
+  // A start that was killed in the middle of the copy: what it left is no copy.
+  assert.equal((await run('store', 'back')).code, 0);
+  await rename(copy, join(copies, 'unfinished'));
+  await rm(join(copies, 'unfinished', 'store', 'pglite', 'PG_VERSION'));
+  const again = await start();
+  assert.equal(again.code, 0, again.text);
+  assert.ok(again.text.includes(`First it copied the store to ${copy}.`), again.text);
+  assert.deepEqual(await notes(join(copy, 'store')), ['before']);
+  assert.equal(await exists(join(copies, 'unfinished')), false);
+});
+
+test('With no room or no right for the copy, the start stops, and the older store stays as it is.', async (t) => {
+  const { store, copies, copy, run, notes, start, waiting } = await realOlderStore(t);
+  const refused = async (reason: RegExp) => {
+    for (const command of [['serve', '--port', '8799'], ['memory', 'list']]) {
+      const { code, text } = await run(...command);
+      assert.equal(code, 1, text);
+      assert.ok(text.startsWith(`The store was not upgraded, and nothing in it was changed. This version first copies the store to ${copies}, and that failed: `), text);
+      assert.match(text, reason);
+      assert.match(text, /Free some space, or give this user the right to write there, and start again\.$/u);
+    }
+    assert.equal(await waiting(), NEWEST.length);
+    assert.deepEqual(await notes(), ['before']);
+    assert.equal(await exists(copies), false);
+  };
+  const full = t.mock.method(promises, 'statfs', async () => ({ blocks: 1_000_000, bsize: 1, bavail: 200 * 1_024 * 1_024 }));
+  syncBuiltinESMExports();
+  try {
+    await refused(/the copy needs \d+ MB of free space, and 200 MB are free\./u);
+  } finally {
+    full.mock.restore();
+    syncBuiltinESMExports();
+  }
+  // Root may write anywhere.
+  if (process.getuid?.() !== 0) {
+    await chmod(join(store, '..'), 0o500);
+    try { await refused(/EACCES/u); } finally { await chmod(join(store, '..'), 0o700); }
+  }
+  // The reason is gone: the same start copies and goes on.
+  assert.equal((await start()).code, 0);
+  assert.equal(await waiting(join(copy, 'store')), NEWEST.length);
+});
+
+test('What a killed copy left does not take the room of the next one, and a file of the lock is not measured.', async (t) => {
+  const { store, copies, copy, run, waiting } = await realOlderStore(t);
+  const left = join(copies, 'unfinished');
+  await mkdir(join(left, 'store'), { recursive: true });
+  await writeFile(join(left, 'store', 'part'), 'half');
+  const passing = join(store, 'pglite.mana.lock.01234567-89ab-cdef-0123-456789abcdef.tmp');
+  await writeFile(passing, '');
+  const read = promises.lstat;
+  const room = t.mock.method(promises, 'statfs', async () => ({ blocks: 1_000_000, bsize: 1, bavail: await exists(left) ? 0 : 4 * 1_024 ** 3 }));
+  const gone = t.mock.method(promises, 'lstat', async (path: string) => read(String(path) === passing ? `${path}.gone` : path));
+  syncBuiltinESMExports();
+  try {
+    const { code, text } = await run('memory', 'list');
+    assert.equal(code, 0, text);
+  } finally {
+    room.mock.restore();
+    gone.mock.restore();
+    syncBuiltinESMExports();
+  }
+  assert.ok(room.mock.callCount() > 0);
+  assert.equal(await exists(left), false);
+  assert.equal(await waiting(join(copy, 'store')), NEWEST.length);
+});
+
+test('A store of a newer version is refused, and it gets no copy.', async (t) => {
+  const { store, copies, run } = await realOlderStore(t);
+  await sqlOf(store, "INSERT INTO canon.schema_migration (id) VALUES ('999_later')");
+  const refused = await run('memory', 'list');
+  assert.equal(refused.code, 1);
+  assert.match(refused.text, /does not know: 999_later/u);
+  assert.equal(await exists(copies), false);
 });

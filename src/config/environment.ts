@@ -53,8 +53,6 @@ export const ENVIRONMENT_CATALOG: Readonly<Record<string, Validator>> = Object.f
   // server certificate is verified against. Unset keeps the bundled RDS roots.
   MANA_DATABASE_CA_FILE: absolutePath,
   MANA_TENANT_ID: tenantId,
-  // The public demo tenant (issue #176). The demo lane checks the demo pattern at use.
-  MANA_DEMO_TENANT_ID: tenantId,
   MANA_BLOB_URL: s3OrFileUrl,
   MANA_APPLY_MIGRATIONS: flag,
   // Issue #1471: 1 lets the hourly run erase an organization 30 days after its
@@ -150,13 +148,6 @@ export const ENVIRONMENT_CATALOG: Readonly<Record<string, Validator>> = Object.f
   MANA_JUDGMENT_API_KEY: (value) => (value.trim().length >= 16 ? null : 'must be at least 16 characters'),
   MANA_JUDGMENT_MODEL: nonEmpty,
   // X source
-  MANA_X_CLIENT_ID: nonEmpty,
-  MANA_X_CLIENT_SECRET: nonEmpty,
-  MANA_X_REDIRECT_URI: httpUrl,
-  MANA_X_USER_ID: nonEmpty,
-  MANA_X_STATE_DIRECTORY: absolutePath,
-  MANA_X_ARTICLE_POST_ID: nonEmpty,
-  MANA_X_API_BASE_URL: httpsUrl,
   // Operator shell (read by scripts, present in the same process environment)
   MANA_DEV_BUCKET: nonEmpty,
   MANA_DEV_MASTER_PASSWORD: nonEmpty,

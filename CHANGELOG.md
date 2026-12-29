@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.6.0 (December 2026)
+
+If you come from 0.4.0, read the changes of 0.5.1 and 0.5.0 below too.
+
+- A new store finds memories by meaning with the model of Google, EmbeddingGemma 2. In our measure the right memory is in the first five for 76 of 100 questions, and with Granite for 66. It is larger and slower: 207 MB against 87, and 0.43 seconds for one search at 10,000 memories against 0.15.
+- A store that Granite has read stays on Granite. Nothing is fetched and nothing is read again before you ask for it.
+- `mana meaning use google` and `mana meaning use granite` change the model. The old one goes on answering until the new one has read every memory. A restart goes on where it was, and a full disk leaves the search as it was.
+- A machine with less than 1.8 GB of memory gets Granite and says so. The same when the first start of the model of Google fails or ends Mana Memory two times. A machine with less than 1.5 GB runs no model: before, the system could end Mana Memory there.
+- `mana meaning get` names the size and the source before it starts, checks the free space first, and says what to do without internet.
+- The Docker image holds both models and needs 980 MB.
+- A search or a list gives your agent a short answer: ten results cost about a quarter of the tokens. `detail: "full"` gives the ids, the origin and the scores as before.
+- An agent can read a memory by its key, not only by its id.
+- An upgrade keeps a way back, also when you did not run `store copy`. The first start on the store of an earlier version copies the store before it changes it, and says where the copy is. With no room for the copy it does not start and changes nothing. Before, a new clone upgraded the store of the Docker volume with no copy.
+- Without Docker, Node.js 26.15.1 or later is needed. Earlier versions of 26 have a critical security fault (CVE-2026-143945), and Mana Memory does not start on them. The Docker image has 26.15.1.
+- The README is short now. The commands, the numbers and the details are in the guides in `docs/`.
+
 ## 0.5.1 (December 2026)
 
 0.5.0 was not published. If you come from 0.4.0, read its changes below too.
@@ -16,7 +32,7 @@
 - An agent can list what changed since a day.
 - The address `http://127.0.0.1:8765/` says what runs there and how to open the settings page.
 - `store backup <file>` writes the whole store as one file that only you can read. No other command can open the store until the file is written, and a backup that fails says so and leaves the earlier file.
-- `store restore <file>` puts it back, with Docker or without. The store that you had moves aside, and only after the one of the file opened. A backup of a newer version, and a store or a file with a link in it, are refused.
+- `store restore <file>` puts it back, with Docker or without. The store that you had moves aside, and only after the one of the file opened. A backup of a newer version, and a store or a file with a link in it, are refused. An agent that you removed after the backup comes back, and the restore names it with the command that removes it.
 - README: backup and restore, an import of a folder of notes, the first memory, and questions and answers.
 - 0.5.1 opens a store of 0.2.0 to 0.5.0 and changes it: an earlier version cannot open it again. Use `store copy` first, as the README shows.
 
