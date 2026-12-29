@@ -11,7 +11,7 @@ body:
     id: version
     attributes:
       label: Mana Memory version
-      placeholder: "0.5.1"
+      placeholder: "0.6.0"
     validations:
       required: true
   - type: dropdown
@@ -27,7 +27,7 @@ body:
     id: platform
     attributes:
       label: Operating system and Node.js version
-      placeholder: "macOS 26, Node.js 26.12"
+      placeholder: "macOS 26, Node.js 26.15.1"
     validations:
       required: true
   - type: textarea

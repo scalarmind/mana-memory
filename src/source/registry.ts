@@ -165,9 +165,3 @@ export function registerSkillSource(principalId: string, tenantId?: string): Sou
   };
 }
 
-export function assertXBookmarksPath(path: string, nativeUserId: string): void {
-  const approved = `/2/users/${nativeUserId}/bookmarks`;
-  if (path !== approved) {
-    throw new Error(`The X request path is outside the approved source root: ${path}.`);
-  }
-}

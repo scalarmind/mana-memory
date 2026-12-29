@@ -592,7 +592,7 @@ test('A model server is one on this machine only.', async (t) => {
 test('The worker takes a question first, starts again after it stopped, and reports a crash.', async () => {
   const script = new URL(`data:text/javascript,${encodeURIComponent(`
     import { parentPort } from 'node:worker_threads'; let count = 0;
-    parentPort.on('message', (text) => { if (text === 'crash') process.exit(3); count += 1; setTimeout(() => parentPort.postMessage({ vector: [count] }), 5); });`)}`);
+    parentPort.on('message', ({ text }) => { if (text === 'crash') process.exit(3); count += 1; setTimeout(() => parentPort.postMessage({ vector: [count] }), 5); });`)}`);
   const model = workerModel('test/worker', '/nowhere', 60_000, script);
   const order: string[] = [];
   const ask = async (text: string, first = false) => model.embed(text, first).then((vector) => { order.push(text); return vector; });

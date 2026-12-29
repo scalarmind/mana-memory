@@ -5,6 +5,7 @@ import { dirname, resolve } from 'node:path';
 import { setTimeout as wait } from 'node:timers/promises';
 import { CANONICAL_MIGRATIONS, type Migration } from './migrations.ts';
 import { rebuildContextProjection } from '../context/projection.ts';
+import { beforeUpgrade } from './before-upgrade.ts';
 import { storeOpenElsewhereMessage } from './store-lock-message.ts';
 import { createHeldFile, listenForLock, livenessPath, probeHeldFile, probeLiveness, type Liveness } from './lock-liveness.ts';
 import { currentBoot, flockToken, fromAnotherBoot, lockToken, parseLockToken } from './state-lock-token.ts';
@@ -586,6 +587,17 @@ async function memoryTemplate(tenantId: string): Promise<Blob> {
   return template;
 }
 
+// True when a migration waits for a store that an earlier version made. A store
+// with no migration yet holds nothing, and one with an unknown migration is
+// refused by applyMigrations.
+async function isOlderStore(database: DatabaseClient): Promise<boolean> {
+  const made = await database.query<{ readonly name: string | null }>("SELECT to_regclass('canon.schema_migration')::text AS name");
+  if ((made.rows[0]?.name ?? null) === null) return false;
+  const applied = (await database.query<{ readonly id: string }>('SELECT id FROM canon.schema_migration')).rows.map((row) => row.id);
+  return applied.length > 0 && unknownMigrationIds(applied, CANONICAL_MIGRATIONS).length === 0
+    && CANONICAL_MIGRATIONS.some((migration) => !applied.includes(migration.id));
+}
+
 async function openDatabaseDirect(target: string, tenantId: string): Promise<DatabaseHandle> {
   if (isServerDatabaseTarget(target)) {
     const { openServerDatabase } = await import('./server-database.ts');
@@ -600,13 +612,27 @@ async function openDatabaseDirect(target: string, tenantId: string): Promise<Dat
     await releaseStateLock(lock);
     throw error;
   }
-  const database = soleOwner(withTransactionOptions(new PGlite(target, {
-    extensions: { vector }, ...(loadDataDir === undefined ? {} : { loadDataDir }),
-  }), target));
-  try {
-    await database.waitReady;
+  const open = async (): Promise<PGliteDatabase> => {
+    const opened = soleOwner(withTransactionOptions(new PGlite(target, {
+      extensions: { vector }, ...(loadDataDir === undefined ? {} : { loadDataDir }),
+    }), target));
+    await opened.waitReady;
     // The session tenant feeds the fail-closed tenant_id column default.
-    await database.query("SELECT set_config('app.tenant_id', $1, false)", [tenantId]);
+    await opened.query("SELECT set_config('app.tenant_id', $1, false)", [tenantId]);
+    return opened;
+  };
+  let database: PGliteDatabase;
+  try {
+    database = await open();
+    if (loadDataDir === undefined) {
+      const older = await isOlderStore(database).catch(async (error: unknown) => { await database.close(); throw error; });
+      if (older) {
+        // The files of a database are whole only when it is closed.
+        await database.close();
+        await beforeUpgrade(target);
+        database = await open();
+      }
+    }
   } catch (error) {
     await releaseStateLock(lock);
     throw error;

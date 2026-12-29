@@ -20,7 +20,7 @@ import { rebuildContextProjection } from '../context/projection.ts';
 import { writeOperatorLine } from '../mcp/log.ts';
 import type { CleanupDatabase } from '../storage/blob-cleanup.ts';
 import type { DatabaseClient, DatabaseTransaction } from '../storage/database.ts';
-import { lockTenantLedger, sessionTenant } from '../storage/repository.ts';
+import { ledgerLockUnknown, lockTenantLedger, sessionTenant } from '../storage/repository.ts';
 import { CLOSURE_LIMITS, laterClosure, type ClosureLimits } from './projection-closure.ts';
 import { rebuildSearchProjection, replaceSearchRows } from './projection.ts';
 import { addLinks, dropLinks, requestLinkLimit } from '../knowledge/link-index.ts';
@@ -261,6 +261,7 @@ export async function applyProjectionDelta(
   } catch (error) {
     if (!(error instanceof DeltaNotValid)) throw error;
     await transaction.exec(`ROLLBACK TO SAVEPOINT ${DELTA_SAVEPOINT}`);
+    ledgerLockUnknown(transaction);
     return { outcome: 'fallback', tenantId: error.tenantId, reason: 'invalid' };
   }
   await transaction.exec(`RELEASE SAVEPOINT ${DELTA_SAVEPOINT}`);

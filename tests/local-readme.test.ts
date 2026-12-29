@@ -1,4 +1,4 @@
-// The commands of the README, as a person uses them: a whole block pasted in an
+// The commands of the README and of the guides in docs/, as a person uses them: a whole block pasted in an
 // interactive shell. A Mac zsh does not read "#" as a comment there, and a shell
 // goes on with the next line after one that failed.
 import assert from 'node:assert/strict';
@@ -6,14 +6,16 @@ import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
-const readme = await readFile(join(ROOT, 'README.md'), 'utf8');
-const blocks = [...readme.matchAll(/^( *)```sh\n([\s\S]*?)^ *```$/gmu)].map((found) => (found[2] as string).replaceAll(new RegExp(`^${found[1]}`, 'gmu'), ''));
-const inBackup = [...(/^### Back up and restore\n([\s\S]*?)^### /mu.exec(readme)?.[1] ?? '').matchAll(/^```sh\n([\s\S]*?)^```$/gmu)].map((found) => found[1] as string);
+const PAGES = ['README.md', 'CONTRIBUTING.md', 'SECURITY.md', ...(await readdir(join(ROOT, 'docs'))).map((name) => `docs/${name}`)];
+const pages = new Map(await Promise.all(PAGES.map(async (name) => [name, await readFile(join(ROOT, name), 'utf8')] as const)));
+const commands = (page: string): string[] => [...page.matchAll(/^( *)```sh\n([\s\S]*?)^ *```$/gmu)].map((found) => (found[2] as string).replaceAll(new RegExp(`^${found[1]}`, 'gmu'), ''));
+const blocks = [...pages.values()].flatMap(commands);
+const inBackup = commands(pages.get('docs/backup.md') as string);
 const SHELLS = ([['zsh', '-f', '-i'], ['bash', '--noprofile', '--norc', '-i']] as const).filter(([shell]) => spawnSync(shell, ['-c', ':']).status === 0);
 
 test('Each block of commands has no comment and is one command, so it stops at the first failure.', () => {
@@ -26,6 +28,26 @@ test('Each block of commands has no comment and is one command, so it stops at t
     assert.equal(lines.length, 1, block);
     assert.doesNotMatch(lines[0] as string, /;/u, block);
   }
+});
+
+// The name that GitHub gives a heading in an address.
+const anchors = (page: string): string[] => [...page.replaceAll(/^ *```[\s\S]*?^ *```$/gmu, '').matchAll(/^#+ (.+)$/gmu)]
+  .map((found) => (found[1] as string).toLowerCase().replaceAll(/[^\p{L}\p{N} _-]/gu, '').replaceAll(' ', '-'));
+
+test('Each link and each picture of the README and of the guides leads to a file and a heading that exist.', async () => {
+  let seen = 0;
+  for (const [name, page] of pages) {
+    for (const found of page.matchAll(/\]\(([^)\s]+)\)|(?:src|srcset|href)="([^"]+)"/gu)) {
+      const link = (found[1] ?? found[2]) as string;
+      if (/^https?:/u.test(link)) continue;
+      const [path, heading] = link.split('#') as [string, string | undefined];
+      const to = path === '' ? name : join(dirname(name), path);
+      assert.ok((await stat(join(ROOT, to))).isFile(), `${name}: ${link}`);
+      if (heading !== undefined) assert.ok(anchors(pages.get(to) as string).includes(heading), `${name}: ${link}`);
+      seen += 1;
+    }
+  }
+  assert.ok(seen > 40, String(seen));
 });
 
 // The words that a command prints, after a prompt or not, and not the command itself.

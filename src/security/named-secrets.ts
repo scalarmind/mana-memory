@@ -16,7 +16,8 @@ export const SECRET_NAMES = `${PASSWORD_NAME}|${KEY_NAME}`;
 const GAP = String.raw`[^\S\n]{0,8}`;
 // "for the staging server", "du wifi", "für den Drucker".
 const WHOSE = String.raw`(?: (?:for|of|to|at|on|du|de|des|del|della|do|da|van|voor|para|pour|für|vom|von|zum) [^\n.;:=]{1,60}?| (?:wi-?fi|wlan|admin|root|actuel|temporaire|provisoire))?`;
-const IS = String.raw`(?:is|was|ist|war|lautet|est|es|è|é)(?: now| still| jetzt| noch| maintenant| toujours| ahora| adesso| nu| agora)?(?!\p{L})`;
+// A whole word: "for the test shop" and "for this router" hold no verb.
+const IS = String.raw`(?<!\p{L})(?:is|was|ist|war|lautet|est|es|è|é)(?: now| still| jetzt| noch| maintenant| toujours| ahora| adesso| nu| agora)?(?!\p{L})`;
 const MARKS = '["\'`*_\\])]{0,3}';
 const named = new RegExp(`(?:(?<password>${PASSWORD_NAME})|${KEY_NAME})(?:${[
   // An assignment, a YAML key, a JSON member, a table cell, a label.
@@ -45,7 +46,7 @@ const ticket = /^[A-Z]{1,6}-\d{1,5}$/u;
 const member = /^[A-Za-z_$][\w$]{0,30}(?:(?:\?\.|\.|->|::)[A-Za-z_$][\w$]{0,30})+$/u;
 const wordChain = /^\p{L}{2,}(?:[-_./]\p{L}+)*(?:[-.]v?\d{1,4})?$/u;
 // What a sentence says about a password in one last word: "is expired", "ist abgelaufen", "est perdu".
-const about = /(?:ed|ing|ion|al|ive|ble|ic|ry|ous|ique|ée?s?|iert|oire|aire|bar|lich|isch|ig|en)$|^(?:string|text|number|boolean|null|none|nil|undefined|true|false|empty|blank|random|unique|wrong|right|weak|strong|secure|safe|short|long|old|new|same|reset|gone|lost|there|here|fine|bitwarden|keychain|keepass|dashlane|vault|doppler|clerk|okta|falsch|sicher|neu|alt|leer|kurz|lang|weg|gleich|keine?s?|perdue?|personnel(?:le)?|faux|sûre?|vide|aucune?|ici|strict)$/iu;
+const about = /(?:ed|ing|ion|al|ive|ble|ic|ry|ous|ique|ée?s?|iert|oire|aire|bar|lich|isch|ig|en)$|^(?:string|text|number|boolean|null|none|nil|undefined|true|false|empty|blank|random|unique|wrong|right|weak|strong|secure|safe|short|long|old|new|same|reset|gone|lost|there|here|fine|bitwarden|keychain|keepass|dashlane|vault|doppler|clerk|okta|falsch|sicher|neu|alt|leer|kurz|lang|weg|gleich|keine?s?|perdue?|requise?|personnel(?:le)?|faux|sûre?|vide|aucune?|ici|strict)$/iu;
 
 // The rest of a line that ends here, or goes on with a comment.
 const lineEnds = /^[.,;:!?)]*(?:[^\S\n]*(?:\n|$)|[^\S\n]+(?:#|\/\/)[^\S\n])/u;

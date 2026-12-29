@@ -12,17 +12,9 @@ export type RetrievalBounds = {
   readonly standingInstructionsMaximumBytes: number;
   // Bytes one MCP tool result may serialize to.
   readonly mcpMaximumResponseBytes: number;
-  // Web capture and verification: connection wait, body read wait, body size.
-  readonly webRequestTimeoutMs: number;
-  readonly webReadTimeoutMs: number;
-  readonly webMaximumBytes: number;
   // Rate limits (Move 116): calls one token, and one tenant, may make in one minute.
   readonly rateLimitPerTokenMinute: number;
   readonly rateLimitPerTenantMinute: number;
-  // The public demo lane (issue #176): calls one source address, and the demo
-  // tenant, may make in one minute. No plan share scales them.
-  readonly demoRateLimitPerAddressMinute: number;
-  readonly demoRateLimitPerTenantMinute: number;
   // One batch write (Move 133): how many memories it may carry, how many bytes
   // of text across them, and when it stops and reports the rest unprocessed
   // rather than being killed by the function timeout.
@@ -68,18 +60,6 @@ export const RETRIEVAL_BOUND_DEFINITIONS: Readonly<Record<keyof RetrievalBounds,
     key: 'MANA_MCP_MAXIMUM_RESPONSE_BYTES', defaultValue: 256 * 1_024, minimum: 16 * 1_024, maximum: 1_024 * 1_024, unit: 'bytes',
     purpose: 'one serialized MCP tool result',
   },
-  webRequestTimeoutMs: {
-    key: 'MANA_WEB_REQUEST_TIMEOUT_MS', defaultValue: 10_000, minimum: 1_000, maximum: 60_000, unit: 'ms',
-    purpose: 'wait for a web source to answer a capture or verification request',
-  },
-  webReadTimeoutMs: {
-    key: 'MANA_WEB_READ_TIMEOUT_MS', defaultValue: 10_000, minimum: 1_000, maximum: 60_000, unit: 'ms',
-    purpose: 'wait for each read of a web response body',
-  },
-  webMaximumBytes: {
-    key: 'MANA_WEB_MAXIMUM_BYTES', defaultValue: 2_000_000, minimum: 64 * 1_024, maximum: 20_000_000, unit: 'bytes',
-    purpose: 'one web response body',
-  },
   // The paid plan's limits; a plan runs at its share of them (Free at a
   // fifth: 1 call a second per token, 5 per tenant). Owner, 2026-09-23.
   rateLimitPerTokenMinute: {
@@ -89,14 +69,6 @@ export const RETRIEVAL_BOUND_DEFINITIONS: Readonly<Record<keyof RetrievalBounds,
   rateLimitPerTenantMinute: {
     key: 'MANA_RATE_LIMIT_PER_TENANT_MINUTE', defaultValue: 1_500, minimum: 10, maximum: 100_000, unit: 'calls',
     purpose: 'authenticated calls one tenant of a paid plan may make in one minute',
-  },
-  demoRateLimitPerAddressMinute: {
-    key: 'MANA_DEMO_RATE_LIMIT_PER_ADDRESS_MINUTE', defaultValue: 30, minimum: 1, maximum: 600, unit: 'calls',
-    purpose: 'anonymous demo calls one source address may make in one minute',
-  },
-  demoRateLimitPerTenantMinute: {
-    key: 'MANA_DEMO_RATE_LIMIT_PER_TENANT_MINUTE', defaultValue: 300, minimum: 10, maximum: 3_000, unit: 'calls',
-    purpose: 'anonymous demo calls the demo tenant may take in one minute',
   },
   batchMemoryEntries: {
     key: 'MANA_BATCH_MEMORY_ENTRIES', defaultValue: 100, minimum: 1, maximum: 500, unit: 'calls',
@@ -171,10 +143,4 @@ export function readRetrievalBounds(environment: Readonly<Record<string, string 
   }
   if (problems.length > 0) throw new Error(`The retrieval bounds are not valid. ${problems.join(' ')}`);
   return values as RetrievalBounds;
-}
-
-export type WebBounds = Pick<RetrievalBounds, 'webRequestTimeoutMs' | 'webReadTimeoutMs' | 'webMaximumBytes'>;
-
-export function webBoundsOf(bounds: RetrievalBounds): WebBounds {
-  return { webRequestTimeoutMs: bounds.webRequestTimeoutMs, webReadTimeoutMs: bounds.webReadTimeoutMs, webMaximumBytes: bounds.webMaximumBytes };
 }

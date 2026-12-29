@@ -8,7 +8,10 @@ import {
 } from './access-segments.ts';
 import type { RequesterVector } from './types.ts';
 
-export type MemoryAudience = 'private' | 'tenant' | readonly string[];
+export type MemoryAudience = 'private' | 'tenant' | `team:${string}` | readonly string[];
+
+// One person has no team, so resolveAudience refuses a team name and nothing throws this.
+export class TeamNameRefusal extends Error {}
 
 // Key families that exist to be shared default to the tenant audience.
 const TENANT_DEFAULT_KEY_PREFIXES = ['config/', 'highlight/', 'learning/'] as const;

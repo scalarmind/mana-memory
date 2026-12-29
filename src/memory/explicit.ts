@@ -12,18 +12,19 @@ import type { RequesterVector } from '../authorization/types.ts';
 import { deriveArtifactIdentity, sha256Hex } from '../knowledge/artifact-identity.ts';
 import { evidenceBlocksForDocument, firstLineTitle, normalizeDocument } from '../knowledge/document.ts';
 import { captureArtifacts, MemoryKeyRace, SkillKeyRace } from '../ingestion/capture.ts';
-import { cleanTitle, credentialCandidateCount, keptTitle, MEMORY_CREDENTIAL_REFUSAL, shownTitle, uncontainedHighEntropyTokenCount, WITHHELD_TITLE } from '../security/content-checks.ts';
-import { readableArtifactIds, readArtifact } from '../search/read.ts';
+import { cleanTitle, credentialCandidateCount, keptTitle, MEMORY_CREDENTIAL_REFUSAL, reasonCredentialRefusal, shownTitle, uncontainedHighEntropyTokenCount, WITHHELD_TITLE } from '../security/content-checks.ts';
+import { newestReadableMemories, readableArtifactIds, readArtifact } from '../search/read.ts';
+import { openChanges, withOpenReason } from './change-reason.ts';
 import { resolveCollectionScope } from '../knowledge/collections.ts';
 import { reviewSignals, type ReviewSignal } from './queue.ts';
 import { isStandingRecordKey } from './standing-instructions.ts';
-import { refuseMemoryPastPlan } from '../account/plan.ts';
 import { requireProjectionUpdated, updateProjection } from '../search/projection-delta.ts';
 import { sessionAudience } from '../search/projection.ts';
 import { registerMemorySource } from '../source/registry.ts';
 import type { BlobStore } from '../storage/blob-store.ts';
 import {
   appendEvent,
+  authorizedConnection,
   authorizeSourceConnection,
   lockTenantLedger,
   registerSourceConnection,
@@ -31,7 +32,7 @@ import {
 } from '../storage/repository.ts';
 import { ledgerCheckedWrite, verifyLedgerAfterWrite } from '../storage/ledger-check.ts';
 import { mintedGrantEnded } from '../account/agent-tokens.ts';
-import { authorizationFacts, currentPolicyEpoch } from '../authorization/evaluation.ts';
+import { authorizationFacts } from '../authorization/evaluation.ts';
 import {
   audienceReachesTenantOrOrgNode, ORG_TAXONOMY_MEMORY_KEY, refuseRestrictedSourceAudience,
 } from '../authorization/taxonomy.ts';
@@ -53,18 +54,6 @@ export const MEMORY_STATES = [
 ] as const;
 export type MemoryState = typeof MEMORY_STATES[number];
 export const MEMORY_LIST_MAXIMUM_PAGES = 50;
-
-export const QUARANTINED_EVIDENCE_MESSAGE = 'The memory evidence is in quarantine.';
-
-// A proposal that cites quarantined evidence, told apart from evidence that
-// is absent. The writer sees it only for a message of its own session, or
-// for a block it is authorized to read, so it discloses nothing new.
-export class QuarantinedEvidenceRefusal extends Error {
-  override readonly name = 'QuarantinedEvidenceRefusal';
-  constructor() {
-    super(QUARANTINED_EVIDENCE_MESSAGE);
-  }
-}
 
 // Issue #982 (owner, option a, 2026-12-19): the refusal of a standing record
 // write by a grant with no admin action. It tells the agent what to do, and it
@@ -92,6 +81,11 @@ export const NARROWING_MESSAGE =
 // does, which the skills of Mana quote, and it fits the reason of a batch entry.
 export const NARROWING_OWN_MESSAGE =
   'Others read the record of this key and would lose it. Store your own note under another key. The record is yours: to take it back, dismiss it.';
+
+// The same record again under a key whose record was dismissed or deleted. It
+// fits the reason of an import and of a batch entry (BATCH_REASON_MAXIMUM).
+export const CLOSED_RECORD_MESSAGE =
+  'This store holds this revision, and it was dismissed or deleted here. To have it back, store its text again under the key.';
 
 export const DAY_REFUSAL = 'The day must be a day of the calendar, such as 2026-12-26.';
 
@@ -141,32 +135,6 @@ export class StandingWriteRefusal extends Error {
   }
 }
 
-// The writer's own quarantined session message, under the rules of a session
-// read: a grant that still resolves, with the get action, and every segment
-// the message carries. A narrowed grant learns nothing about it.
-async function ownQuarantinedMessage(
-  database: DatabaseHandle, artifactId: string, requester: RequesterVector, now: string,
-): Promise<boolean> {
-  if (!requester.allowedActions.includes('get') || requester.fieldClearance.agent_memory === undefined
-    || Date.parse(requester.expiresAt) <= Date.parse(now)
-    || requester.policyEpoch !== await currentPolicyEpoch(database)) return false;
-  const held = await database.query<{ artifact_id: string }>(
-    `SELECT message.artifact_id FROM canon.session_message message
-     JOIN canon.agent_session session ON session.session_id = message.session_id
-     JOIN canon.artifact artifact ON artifact.artifact_id = message.artifact_id
-     WHERE message.artifact_id = $1 AND session.actor_principal = $2 AND session.actor_agent = $3
-       AND artifact.security_status = 'QUARANTINED' AND artifact.deleted_seq IS NULL
-       AND ($4::boolean OR NOT EXISTS (
-         SELECT 1 FROM canon.artifact_access_segment binding
-         WHERE binding.artifact_id = artifact.artifact_id AND binding.replaced_seq IS NULL
-           AND NOT (binding.segment_id = ANY($5::text[]))
-       ))`,
-    [artifactId, requester.identity.principalId, requester.identity.actingAgent,
-      requester.authorizedScope.includes('*'), requester.authorizedScope],
-  );
-  return held.rows[0] !== undefined;
-}
-
 export type MemoryQualityVerdict = {
   readonly decision: 'accept' | 'warn' | 'reject';
   readonly reasons: readonly ('text_too_short' | 'probable_duplicate')[];
@@ -174,13 +142,16 @@ export type MemoryQualityVerdict = {
 
 export type ExplicitMemoryResult = {
   readonly artifactId: string;
-  readonly state: 'active' | 'proposed' | 'quarantined';
+  readonly state: 'active' | 'quarantined';
   readonly memoryType: MemoryType;
   readonly sourceArtifactId: string;
   readonly evidenceBlockIds: readonly string[];
   readonly priorArtifactId: string | null;
   readonly memoryKey: string | null;
   readonly quality: MemoryQualityVerdict;
+  // What the form of a learning lacks (learning-form.ts), and a kept title that
+  // can be out of date (keptTitleHints). The record is stored.
+  readonly hints?: readonly string[];
 };
 
 export type InteractionMemoryResult = ExplicitMemoryResult & {
@@ -205,8 +176,6 @@ export type InteractionMemoryResult = ExplicitMemoryResult & {
   readonly notice?: string;
   // Who reads the record now, in the words that an agent tells a person.
   readonly readers: string;
-  // What the form of a learning lacks (learning-form.ts). The record is stored.
-  readonly hints?: readonly string[];
 };
 
 export function degradedWriteNotice(input: { readonly memoryKey: string | null; readonly artifactId: string }): string {
@@ -352,10 +321,14 @@ async function authorizedMemoryViews(input: {
      WHERE artifact_id = ANY($1::text[]) AND removed_seq IS NULL AND collection_id = ANY($2::text[])`,
     [readable, input.collectionIds],
   )).rows.map((row) => row.artifact_id));
+  const open = await openChanges({
+    database: input.database, artifactIds: readable, requester: input.requester, now: input.now,
+    ...(input.collectionIds === undefined ? {} : { collectionIds: input.collectionIds }),
+  });
   return input.rows.flatMap((row) => {
     const held = texts.get(row.artifact_id);
     if (held === undefined || (members !== null && !members.has(row.artifact_id))) return [];
-    return [{ text: held.body, view: {
+    return [{ text: held.body, view: withOpenReason({
       artifactId: row.artifact_id, memoryType: row.memory_type, state: row.state,
       title: shownTitle(held.title), preview: memoryPreview(held.body),
       sourceArtifactId: row.source_artifact_id,
@@ -363,12 +336,11 @@ async function authorizedMemoryViews(input: {
       creatorPrincipal: row.creator_principal,
       observedAt: storedInstant(row.observed_at), validFrom: storedInstant(row.valid_from),
       validUntil: row.valid_until === null ? null : storedInstant(row.valid_until),
-      // The prior revision and the change reason are history: a requester
-      // without the history action reads neither.
-      priorArtifactId: holdsHistory(input.requester) ? row.prior_artifact_id : null,
-      changeReason: holdsHistory(input.requester) ? row.change_reason : null,
+      // The prior revision and the change reason are history (change-reason.ts).
+      priorArtifactId: open.has(row.artifact_id) ? row.prior_artifact_id : null,
+      changeReason: row.change_reason,
       memoryKey: row.memory_key,
-    } }];
+    }, open) }];
   });
 }
 
@@ -522,6 +494,7 @@ export async function listAllExplicitMemories(input: {
 export async function explainExplicitMemory(input: {
   readonly database: DatabaseHandle; readonly blobStore: BlobStore;
   readonly artifactId: string; readonly requester: RequesterVector; readonly now: string;
+  readonly collectionIds?: readonly string[];
   readonly alsoRead?: AlsoRead;
 }): Promise<ExplicitMemoryExplanation | null> {
   const now = instant(input.now, 'memory read time');
@@ -534,6 +507,7 @@ export async function explainExplicitMemory(input: {
   if (row === undefined) return null;
   const item = (await authorizedMemoryViews({
     database: input.database, rows: [row], requester: input.requester, now,
+    ...(input.collectionIds === undefined ? {} : { collectionIds: input.collectionIds }),
     ...(input.alsoRead === undefined ? {} : { alsoRead: input.alsoRead }),
   }))[0];
   if (item === undefined) return null;
@@ -550,11 +524,17 @@ export async function explainExplicitMemory(input: {
       ORDER BY block.ordinal`, [row.source_artifact_id, view.evidenceBlockIds]);
   if (sourceBlocks.rows.length !== cited.size) return null;
   const history = !holdsHistory(input.requester) ? { rows: [] } : await input.database.query<{
-    state: MemoryState; event_seq: number | bigint; recorded_at: Date | string; reason: string | null;
-  }>(`SELECT history.state, history.event_seq, event.recorded_at, history.reason
+    state: MemoryState; event_seq: number | bigint; recorded_at: Date | string; reason: string | null; successor: string | null;
+  }>(`SELECT history.state, history.event_seq, event.recorded_at, history.reason, event.payload ->> 'successor_artifact_id' AS successor
       FROM canon.memory_state_history history
       JOIN canon.event event ON event.seq = history.event_seq
       WHERE history.artifact_id = $1 ORDER BY history.event_seq`, [input.artifactId]);
+  // The reason that a version was replaced is the one of the next version.
+  const replacedBy = await openChanges({
+    database: input.database, requester: input.requester, now,
+    artifactIds: history.rows.flatMap((item) => (item.state === 'superseded' && item.successor !== null ? [item.successor] : [])),
+    ...(input.collectionIds === undefined ? {} : { collectionIds: input.collectionIds }),
+  });
   return {
     ...view, text,
     evidence: sourceBlocks.rows.filter((block) => cited.has(block.block_id)).map((block) => ({
@@ -563,7 +543,8 @@ export async function explainExplicitMemory(input: {
     })),
     history: history.rows.map((item) => ({
       state: item.state, sequence: BigInt(item.event_seq).toString(),
-      recordedAt: storedInstant(item.recorded_at), reason: item.reason,
+      recordedAt: storedInstant(item.recorded_at),
+      reason: item.state !== 'superseded' || (item.successor !== null && replacedBy.has(item.successor)) ? item.reason : null,
     })),
   };
 }
@@ -603,11 +584,16 @@ export async function requireOwnPrivateMemory(
   }
 }
 
+// An admin's agent retired the true rule of a colleague, because a newer note of
+// somebody else said that it replaces it, and told the admin "done" (2026-12-27).
+export const COLLEAGUE_DISMISSED_NOTICE =
+  'Another person wrote this record. Tell the person so, and that storing its text again under the same key brings it back.';
+
 export async function dismissExplicitMemory(input: {
   readonly database: DatabaseHandle; readonly blobStore: BlobStore;
   readonly artifactId: string; readonly reason: string; readonly requester: RequesterVector;
   readonly actorPrincipal: string; readonly now: string;
-}): Promise<{ readonly dismissed: boolean }> {
+}): Promise<{ readonly dismissed: boolean; readonly notice?: string }> {
   const now = instant(input.now, 'memory dismissal time');
   const reason = reasonText(input.reason, 'memory dismissal reason');
   // Without the correct action, the add action closes the person's own
@@ -649,7 +635,8 @@ export async function dismissExplicitMemory(input: {
     // A dismissal retires the record for every reader (issue #982).
     await requireStandingWriter(transaction, { requester: input.requester, priorArtifactId: input.artifactId });
     if (held.rows[0]?.state === 'rejected') return false;
-    if (held.rows[0]?.state !== 'active') throw new Error('The memory is not active.');
+    // A stored proposal closes here too: its own review left on TOOLS_LEFT_ON.
+    if (held.rows[0]?.state !== 'active' && held.rows[0]?.state !== 'proposed') throw new Error('The memory is not active.');
     const event = await appendEvent(transaction, {
       type: 'memory_dismissed', payload: { artifact_id: input.artifactId },
       recordedAt: now, validFrom: now, actorPrincipal: input.actorPrincipal,
@@ -657,7 +644,7 @@ export async function dismissExplicitMemory(input: {
     });
     await transaction.query(
       `UPDATE canon.memory_record SET state = 'rejected'
-       WHERE artifact_id = $1 AND state = 'active'`, [input.artifactId],
+       WHERE artifact_id = $1 AND state IN ('active', 'proposed')`, [input.artifactId],
     );
     await transaction.query(
       `INSERT INTO canon.memory_state_history(artifact_id, state, event_seq, reason)
@@ -674,7 +661,7 @@ export async function dismissExplicitMemory(input: {
       now: new Date(Date.parse(now) + 1).toISOString(),
     }));
   }
-  return { dismissed };
+  return { dismissed, ...(dismissed && row.creator_principal !== input.actorPrincipal ? { notice: COLLEAGUE_DISMISSED_NOTICE } : {}) };
 }
 
 // Move 230: a person keeps one review queue row, because the memory is right
@@ -748,17 +735,18 @@ export async function keepReviewRow(input: {
 // resort is a connection id, which no write can name as an audience, so that
 // case and an actor with no private segment give an empty list.
 export async function memoryAudience(database: DatabaseClient, memoryArtifactId: string): Promise<readonly string[]> {
-  const source = (await database.query<{ source_artifact_id: string }>(
-    'SELECT source_artifact_id FROM canon.memory_record WHERE artifact_id = $1', [memoryArtifactId],
-  )).rows[0];
-  return source === undefined ? [] : audienceUnderSource(database, source.source_artifact_id, memoryArtifactId);
+  return audienceOf(database, 'canon.memory_record AS memory WHERE memory.artifact_id = $1', [memoryArtifactId]);
 }
 
 // The same audience for a memory that cites this source. A memory that is not
 // written yet has no artifact, and so no bindings of its own.
 async function audienceUnderSource(
-  database: DatabaseClient, sourceArtifactId: string, memoryArtifactId: string | null,
+  database: DatabaseClient, sourceArtifactId: string,
 ): Promise<readonly string[]> {
+  return audienceOf(database, '(VALUES ($1::text, NULL::text)) AS memory(source_artifact_id, artifact_id)', [sourceArtifactId]);
+}
+
+async function audienceOf(database: DatabaseClient, from: string, params: readonly string[]): Promise<readonly string[]> {
   const row = (await database.query<{
     bindings: string[] | null; actors: string[] | null; imported: string[] | null; own: string[] | null;
   }>(
@@ -774,8 +762,8 @@ async function audienceUnderSource(
               WHERE source.artifact_id = memory.source_artifact_id) AS imported,
        ARRAY(SELECT binding.segment_id FROM canon.artifact_access_segment binding
               WHERE binding.artifact_id = memory.artifact_id AND binding.replaced_seq IS NULL) AS own
-       FROM (VALUES ($1::text, $2::text)) AS memory(source_artifact_id, artifact_id)`,
-    [sourceArtifactId, memoryArtifactId],
+       FROM ${from}`,
+    [...params],
   )).rows[0];
   if (row === undefined) return [];
   const actors = row.actors ?? [];
@@ -864,7 +852,7 @@ async function sourceReadersHoldPrior(
   database: DatabaseHandle, sourceArtifactId: string, priorArtifactId: string, actorPrincipal: string,
 ): Promise<boolean> {
   const prior = await memoryAudience(database, priorArtifactId);
-  const next = await audienceUnderSource(database, sourceArtifactId, null);
+  const next = await audienceUnderSource(database, sourceArtifactId);
   if (prior.length > 0 || next.length > 0) return readersHoldPrior(prior, next, actorPrincipal);
   return (await database.query(
     `SELECT 1 FROM canon.memory_record memory
@@ -970,7 +958,7 @@ function memoryText(value: string): string {
 // the ledger. It holds no credential, as the memory text does not.
 export function reasonText(value: string, field: string): string {
   const reason = safeText(value, field, 1_000);
-  if (credentialCandidateCount(reason) > 0) throw new Error(`The ${field} contains a credential candidate.`);
+  if (credentialCandidateCount(reason) > 0) throw new Error(reasonCredentialRefusal(field));
   return reason;
 }
 
@@ -984,21 +972,39 @@ function namedMemoryTitle(value: string): string {
 }
 
 // The title of a memory write. A correction that names none keeps the title
-// of the record it corrects (2026-12-23: it became "case memory"). A new record
-// that names none, and a prior title that is generic, withheld, or that a new
-// reader may not see, takes the first line of the text, as a document without a
-// title does. The standing instructions carry the title of each learning to every
-// agent, and "event memory" told them nothing (2026-12-25).
+// that somebody gave the record it corrects (2026-12-23: it became "case
+// memory"). A new record that names none, and a prior title that came from the
+// text, or is generic, withheld, or not for a new reader, takes the first line
+// of the text, as a document without a title does. A title from the text said
+// "costs 900" over a corrected text that said 990 (2026-12-26). The standing
+// instructions carry the title of each learning to every agent, and "event
+// memory" told them nothing (2026-12-25).
 export function memoryTitle(input: {
   readonly named: string | undefined;
   readonly memoryType: MemoryType;
   readonly text: string;
-  readonly prior: { readonly title: string; readonly readersHoldPrior: boolean } | null;
+  readonly prior: { readonly title: string; readonly fromText: boolean; readonly readersHoldPrior: boolean } | null;
 }): string {
   if (input.named !== undefined) return namedMemoryTitle(input.named);
   if (input.prior === null) return firstLineTitle(input.text);
   const generic = input.prior.title === WITHHELD_TITLE || MEMORY_TYPES.some((type) => genericTitle(type) === input.prior?.title);
-  return input.prior.readersHoldPrior && !generic ? input.prior.title : firstLineTitle(input.text);
+  return input.prior.readersHoldPrior && !input.prior.fromText && !generic ? input.prior.title : firstLineTitle(input.text);
+}
+
+// "1,900", "1 900" and "1900" are one number.
+const numbersIn = (text: string): ReadonlySet<string> => (
+  new Set((text.match(/\d+(?:[.,:'’]\d+|\s\d{3}(?!\d))*/gu) ?? []).map((one) => one.replace(/\D/gu, ''))));
+
+// A title that somebody gave stays, and no code can say that its words are out
+// of date. A number can be compared: the old text had it, and the new one does
+// not. The record is stored, and the answer asks the writer to look.
+export function keptTitleHints(input: {
+  readonly named: string | undefined; readonly title: string; readonly prior: { readonly title: string; readonly body: string } | null; readonly text: string;
+}): readonly string[] {
+  if (input.named !== undefined || input.prior === null || input.title !== input.prior.title) return [];
+  const [before, after] = [numbersIn(input.prior.body), numbersIn(input.text)];
+  return [...numbersIn(input.title)].some((number) => before.has(number) && !after.has(number))
+    ? ['The record kept its title, and the title still has a number that the new text no longer has. If the title is out of date, store the same text again under the same key with a title.'] : [];
 }
 
 function instant(value: string, field: string): string {
@@ -1065,29 +1071,27 @@ export function assessMemoryQuality(input: {
 
 // The duplicate check reads the writer's most recent active memories, not all
 // of them (#907 step 6, 2026-12-10): reading every one made each write grow
-// with the writer's store, 128 of 248 ms at 2,000 records. The verdict is a
-// quality warning, never an access decision, so a bounded window is enough.
+// with the writer's store, 128 of 248 ms at 2,000 records.
+//
+// Only those that this grant reads, inside its collection binding: the warning
+// told a narrower agent of the same person which words a hidden record holds
+// (#1563).
 export const DUPLICATE_CHECK_WINDOW = 200;
 
 export async function recentActiveMemories(
-  database: DatabaseHandle,
-  actorPrincipal: string,
+  input: {
+    readonly database: DatabaseHandle; readonly requester: RequesterVector; readonly now: string;
+    readonly collectionEnvelope?: readonly string[] | undefined;
+  },
   excludedArtifactId: string | null,
   window: number = DUPLICATE_CHECK_WINDOW,
 ): Promise<readonly { readonly title: string; readonly text: string }[]> {
   if (!Number.isSafeInteger(window) || window < 1) throw new Error('The duplicate check window is not valid.');
-  const rows = await database.query<{ title: string; body: string }>(
-    `SELECT document.title, document.body
-     FROM canon.memory_record memory
-     JOIN canon.document_version document ON document.artifact_id = memory.artifact_id
-     WHERE memory.creator_principal = $1 AND memory.state = 'active'
-       AND ${notDeleted('memory.artifact_id')}
-       AND ($2::text IS NULL OR memory.artifact_id <> $2)
-     ORDER BY memory.created_seq DESC
-     LIMIT $3`,
-    [actorPrincipal, excludedArtifactId, window],
-  );
-  return rows.rows.map((row) => ({ title: row.title, text: row.body }));
+  const { database, requester, collectionEnvelope } = input;
+  return newestReadableMemories({
+    database, requester, evaluatedAt: input.now, excludedArtifactId, limit: window,
+    collectionIds: collectionEnvelope === undefined ? null : await resolveCollectionScope(database, collectionEnvelope),
+  });
 }
 
 function stableMemoryKey(value: string | undefined): string | null {
@@ -1156,10 +1160,6 @@ export async function recordExplicitMemory(input: {
   // The writer may raise the sensitivity level above the floor (Move 69).
   readonly classification?: Classification;
   readonly now: string;
-  readonly inference?: {
-    readonly model: string; readonly promptVersion: string;
-    readonly confidence: 'low' | 'medium' | 'high';
-  };
 }): Promise<ExplicitMemoryResult> {
   if (!MEMORY_TYPES.includes(input.memoryType)) throw new Error('The memory type is not valid.');
   if (input.requester.identity.principalId !== input.actorPrincipal) {
@@ -1185,6 +1185,31 @@ export async function recordExplicitMemory(input: {
   if (keyedPrior !== undefined && input.priorArtifactId !== undefined && keyedPrior !== input.priorArtifactId) {
     throw new Error('The memory key and prior memory do not identify the same memory.');
   }
+  // The writer sends their own call again, as after an answer that got lost: it
+  // changes nothing, so it opens no version and needs no more than the first
+  // write (#1565, as recordInteractionMemory).
+  if (keyedPrior !== undefined && input.priorArtifactId === undefined
+    && input.requester.allowedActions.includes('add')) {
+    const held = (await input.database.query<{ title: string }>(
+      `SELECT document.title FROM canon.memory_record memory
+         JOIN canon.document_version document ON document.artifact_id = memory.artifact_id
+        WHERE memory.artifact_id = $1 AND memory.state = 'active' AND memory.creator_principal = $2 AND document.body = $3
+          AND memory.memory_type = $4 AND memory.source_artifact_id = $5 AND memory.evidence_block_ids = $6::jsonb
+          AND memory.valid_until IS NULL`,
+      [keyedPrior, input.actorPrincipal, memoryText(input.text), input.memoryType, input.sourceArtifactId, JSON.stringify(blockIds(input.evidenceBlockIds))],
+    )).rows[0];
+    const raises = input.classification !== undefined
+      && labelRank(input.classification) > labelRank(floorLabel({ sourceLabels: await storedLabels(input.database, [keyedPrior]) }).classification);
+    if (held !== undefined && !raises && input.validFrom === undefined && input.validUntil === undefined
+      && (input.title === undefined || held.title === namedMemoryTitle(input.title))) {
+      await requirePriorInEnvelope(input.database, keyedPrior, input.collectionEnvelope);
+      return {
+        artifactId: keyedPrior, state: 'active', memoryType: input.memoryType, sourceArtifactId: input.sourceArtifactId,
+        evidenceBlockIds: blockIds(input.evidenceBlockIds), priorArtifactId: null, memoryKey,
+        quality: assessMemoryQuality({ text: memoryText(input.text), title: held.title }),
+      };
+    }
+  }
   const priorArtifactId = input.priorArtifactId ?? keyedPrior;
   const action = priorArtifactId === undefined ? 'add' : 'correct';
   if (!input.requester.allowedActions.includes(action)) {
@@ -1201,14 +1226,6 @@ export async function recordExplicitMemory(input: {
     throw new Error(MEMORY_CREDENTIAL_REFUSAL);
   }
   if (input.title !== undefined) namedMemoryTitle(input.title);
-  const inference = input.inference === undefined ? null : {
-    model: safeText(input.inference.model, 'memory extraction model', 200),
-    promptVersion: safeText(input.inference.promptVersion, 'memory prompt version', 100),
-    confidence: input.inference.confidence,
-  };
-  if (inference !== null && !['low', 'medium', 'high'].includes(inference.confidence)) {
-    throw new Error('The inferred memory confidence is not valid.');
-  }
   const evidenceBlockIds = blockIds(input.evidenceBlockIds);
   const changeReason = priorArtifactId === undefined
     ? null : reasonText(input.changeReason ?? 'The stable memory key received a new statement.', 'memory change reason');
@@ -1224,12 +1241,6 @@ export async function recordExplicitMemory(input: {
     evaluatedAt: now,
   });
   if (source?.evidence === null || source?.evidence === undefined) {
-    // A session message with an injection cue is stored in quarantine
-    // (mana_session_append), so the read above refuses it. Only its own
-    // writer, under a grant that still resolves, learns why.
-    if (inference !== null && await ownQuarantinedMessage(input.database, input.sourceArtifactId, input.requester, now)) {
-      throw new QuarantinedEvidenceRefusal();
-    }
     throw new Error('The memory evidence is not available.');
   }
   const availableBlocks = new Set(source.evidence.blocks.map((block) => block.blockId));
@@ -1244,11 +1255,11 @@ export async function recordExplicitMemory(input: {
   }
   // The record gets the readers of its source, and else the connection of the
   // source, as projectedRowsSql gives them.
-  const sourceReaders = await audienceUnderSource(input.database, input.sourceArtifactId, null);
+  const sourceReaders = await audienceUnderSource(input.database, input.sourceArtifactId);
   if (sourceReaders.length === 0 && !await holdsConnectionOf(input.database, input.sourceArtifactId, input.requester)) {
     throw new Error(NO_READER_MESSAGE);
   }
-  let prior: Parameters<typeof memoryTitle>[0]['prior'] = null;
+  let prior: (StoredTitle & { readonly readersHoldPrior: boolean }) | null = null;
   if (priorArtifactId !== undefined) {
     const held = await readArtifact({
       database: input.database,
@@ -1266,7 +1277,7 @@ export async function recordExplicitMemory(input: {
     if (held === null) throw new Error('The requester cannot write this memory.');
     await requirePriorInEnvelope(input.database, priorArtifactId, input.collectionEnvelope);
     prior = {
-      title: await storedTitle(input.database, priorArtifactId),
+      ...await storedTitle(input.database, priorArtifactId),
       readersHoldPrior: input.title === undefined && await sourceReadersHoldPrior(
         input.database, input.sourceArtifactId, priorArtifactId, input.actorPrincipal,
       ),
@@ -1276,18 +1287,18 @@ export async function recordExplicitMemory(input: {
     requester: input.requester, priorArtifactId,
     next: { memoryKey, audience: FOLLOWS_SOURCE },
   });
-  // A proposal changes nothing before a person accepts it. A source with no
-  // segments is open to the holders of its connection only, so it takes a
+  // A source with no segments is open to the holders of its connection only, so it takes a
   // shared record from its readers too. A prior with no segments has no reader
   // that Mana can name.
-  if (inference === null && priorArtifactId !== undefined) {
+  if (priorArtifactId !== undefined) {
     const held = await memoryAudience(input.database, priorArtifactId);
     if (held.length > 0 && takesReadersAway(held, sourceReaders, input.actorPrincipal)) throw new NarrowingRefusal(priorArtifactId);
   }
   const title = memoryTitle({ named: input.title, memoryType: input.memoryType, text, prior });
+  const hints = keptTitleHints({ named: input.title, title, prior, text });
   const quality = assessMemoryQuality({
     text, title,
-    activeMemories: await recentActiveMemories(input.database, input.actorPrincipal, priorArtifactId ?? null),
+    activeMemories: await recentActiveMemories({ ...input, now }, priorArtifactId ?? null),
   });
   const memoryTenant = await sessionTenant(input.database);
   const memorySource = registerMemorySource(input.actorPrincipal, memoryTenant);
@@ -1376,10 +1387,6 @@ export async function recordExplicitMemory(input: {
           validUntil,
           priorArtifactId: priorArtifactId ?? null,
           changeReason,
-          initialState: inference === null ? 'active' : 'proposed',
-          extractionModel: inference?.model ?? null,
-          promptVersion: inference?.promptVersion ?? null,
-          confidence: inference?.confidence ?? 'explicit',
         },
       }],
     });
@@ -1393,151 +1400,21 @@ export async function recordExplicitMemory(input: {
     const held = await input.database.query<{ state: string }>(
       'SELECT state FROM canon.memory_record WHERE artifact_id = $1', [outcome.artifactId],
     );
-    const expectedState = inference === null ? 'active' : 'proposed';
-    if (held.rows[0]?.state !== expectedState) throw new Error('The duplicate artifact is not in the expected memory state.');
+    if (held.rows[0]?.state !== 'active') throw new Error('The duplicate artifact is not in the expected memory state.');
   }
   if (!await verifyLedgerAfterWrite(input.database)) throw new Error('The event ledger verification failed after memory capture.');
   requireProjectionUpdated(await updateProjection({ database: input.database, actorPrincipal: input.actorPrincipal, now }));
   return {
     artifactId: outcome.artifactId,
-    state: outcome.outcome === 'quarantined' ? 'quarantined' : inference === null ? 'active' : 'proposed',
+    state: outcome.outcome === 'quarantined' ? 'quarantined' : 'active',
     memoryType: input.memoryType,
     sourceArtifactId: input.sourceArtifactId,
     evidenceBlockIds,
     priorArtifactId: priorArtifactId ?? null,
     memoryKey,
     quality,
+    ...(hints.length === 0 ? {} : { hints }),
   };
-}
-
-export async function proposeInferredMemory(input: Omit<Parameters<typeof recordExplicitMemory>[0], 'inference'> & {
-  readonly extractionModel: string;
-  readonly promptVersion: string;
-  readonly confidence: 'low' | 'medium' | 'high';
-}): Promise<ExplicitMemoryResult> {
-  return recordExplicitMemory({
-    ...input,
-    inference: {
-      model: input.extractionModel,
-      promptVersion: input.promptVersion,
-      confidence: input.confidence,
-    },
-  });
-}
-
-export async function reviewInferredMemory(input: {
-  readonly database: DatabaseHandle;
-  readonly blobStore: BlobStore;
-  readonly artifactId: string;
-  readonly decision: 'accept' | 'reject';
-  readonly reason: string;
-  readonly requester: RequesterVector;
-  readonly actorPrincipal: string;
-  readonly now: string;
-}): Promise<{ readonly state: 'active' | 'rejected' }> {
-  const now = instant(input.now, 'memory review time');
-  const reason = reasonText(input.reason, 'memory review reason');
-  if (input.requester.identity.principalId !== input.actorPrincipal
-    || input.requester.identity.actingAgent !== null
-    || !input.requester.allowedActions.includes('correct')) {
-    throw new Error('A local human reviewer is required for inferred memory.');
-  }
-  const held = (await input.database.query<{
-    state: MemoryState; source_artifact_id: string; evidence_block_ids: unknown;
-    creator_principal: string; prior_artifact_id: string | null; change_reason: string | null;
-    memory_key: string | null;
-  }>(`SELECT state, source_artifact_id, evidence_block_ids, creator_principal,
-        prior_artifact_id, change_reason, memory_key FROM canon.memory_record WHERE artifact_id = $1`,
-  [input.artifactId])).rows[0];
-  if (held?.state !== 'proposed') {
-    throw new Error('The inferred memory is not available for review.');
-  }
-  const evidenceBlockIds = strings(held.evidence_block_ids);
-  const source = await readArtifact({ database: input.database, blobStore: input.blobStore,
-    artifactId: held.source_artifact_id, level: 4, requester: input.requester, evaluatedAt: now });
-  const available = new Set(source?.evidence?.blocks.map((block) => block.blockId) ?? []);
-  if (evidenceBlockIds.length === 0 || evidenceBlockIds.some((blockId) => !available.has(blockId))) {
-    throw new Error('The inferred memory evidence is not available.');
-  }
-  const state = input.decision === 'accept' ? 'active' : 'rejected';
-  await ledgerCheckedWrite(input.database, async () => input.database.transaction(async (transaction) => {
-    // The ledger lock comes before the row lock, in the order of every
-    // writer that appends first (slice X1).
-    await lockTenantLedger(transaction);
-    const locked = (await transaction.query<{ state: MemoryState }>(
-      'SELECT state FROM canon.memory_record WHERE artifact_id = $1 FOR UPDATE', [input.artifactId],
-    )).rows[0];
-    if (locked?.state !== 'proposed') throw new Error('The inferred memory is not available for review.');
-    // The acceptance activates the record, so it is the write (issue #982). A
-    // proposal is always bound to a source.
-    if (input.decision === 'accept') {
-      await requireStandingWriter(transaction, {
-        requester: input.requester, priorArtifactId: held.prior_artifact_id ?? undefined,
-        next: { memoryKey: held.memory_key, audience: FOLLOWS_SOURCE },
-      });
-    }
-    // An accepted proposal is one more active memory, under the same limit.
-    if (state === 'active' && held.prior_artifact_id === null) await refuseMemoryPastPlan(transaction, now);
-    // Issue #500: a key is one record for the tenant. Another writer can
-    // activate the key after the proposal, so the accept reads it again here,
-    // under the ledger lock, and supersedes only the prior the proposal named.
-    if (state === 'active' && held.memory_key !== null) {
-      const holder = (await transaction.query<{ artifact_id: string }>(
-        `SELECT artifact_id FROM canon.memory_record
-         WHERE memory_key = $1 AND state = 'active'`, [held.memory_key],
-      )).rows[0];
-      if (holder !== undefined && holder.artifact_id !== held.prior_artifact_id) {
-        throw new Error('The memory key holds another active record.');
-      }
-    }
-    const event = await appendEvent(transaction, {
-      type: 'inferred_memory_reviewed', payload: {
-        artifact_id: input.artifactId, decision: input.decision, prior_artifact_id: held.prior_artifact_id,
-      },
-      recordedAt: now, validFrom: now, actorPrincipal: input.actorPrincipal,
-      actorAgent: null, policyEpoch: await currentPolicyEpoch(transaction),
-    });
-    if (state === 'active' && held.prior_artifact_id !== null) {
-      const prior = (await transaction.query<{
-        state: MemoryState; creator_principal: string; deleted_seq: string | null; memory_key: string | null;
-      }>(
-        `SELECT memory.state, memory.creator_principal, artifact.deleted_seq, memory.memory_key
-         FROM canon.memory_record memory
-         JOIN canon.artifact artifact ON artifact.artifact_id = memory.artifact_id
-         WHERE memory.artifact_id = $1 FOR UPDATE OF memory`,
-        [held.prior_artifact_id],
-      )).rows[0];
-      // A correction stays under the key of its prior, as in captureArtifacts
-      // (issue #307): the accept supersedes the prior without that path.
-      if (prior?.state !== 'active' || prior.deleted_seq !== null
-        || prior.creator_principal !== held.creator_principal
-        || (prior.memory_key !== null && prior.memory_key !== held.memory_key)) {
-        throw new Error('The prior memory is not available for inferred correction.');
-      }
-      await transaction.query(
-        `UPDATE canon.memory_record SET state = 'superseded'
-         WHERE artifact_id = $1 AND state = 'active'`, [held.prior_artifact_id],
-      );
-      await transaction.query(
-        `INSERT INTO canon.memory_state_history(artifact_id, state, event_seq, reason)
-         VALUES ($1, 'superseded', $2, $3)`,
-        [held.prior_artifact_id, event.sequence, held.change_reason ?? reason],
-      );
-    }
-    await transaction.query(
-      `UPDATE canon.memory_record SET state = $2 WHERE artifact_id = $1 AND state = 'proposed'`,
-      [input.artifactId, state],
-    );
-    await transaction.query(
-      `INSERT INTO canon.memory_state_history(artifact_id, state, event_seq, reason)
-       VALUES ($1, $2, $3, $4)`, [input.artifactId, state, event.sequence, reason],
-    );
-  }));
-  if (!await verifyLedgerAfterWrite(input.database)) {
-    throw new Error('The event ledger verification failed after inferred memory review.');
-  }
-  requireProjectionUpdated(await updateProjection({ database: input.database, actorPrincipal: input.actorPrincipal, now }));
-  return { state };
 }
 
 // The same refusal as any other write this requester cannot make. Naming
@@ -1547,7 +1424,7 @@ async function requireReadableMemory(
   input: { readonly database: DatabaseHandle; readonly blobStore: BlobStore; readonly requester: RequesterVector },
   artifactId: string,
   now: string,
-): Promise<{ readonly title: string }> {
+): Promise<StoredTitle> {
   const read = () => readArtifact({
     database: input.database, blobStore: input.blobStore, artifactId, level: 0,
     requester: input.requester, evaluatedAt: now, memoryStates: MEMORY_STATES,
@@ -1561,17 +1438,34 @@ async function requireReadableMemory(
     prior = await read();
   }
   if (prior === null) throw new Error('The requester cannot write this memory.');
-  return { title: await storedTitle(input.database, artifactId) };
+  return storedTitle(input.database, artifactId);
 }
 
-// The title that a correction keeps. A read gives the shown title, where
-// List<User> is List(User), so the caller authorizes that read first.
-async function storedTitle(database: DatabaseHandle, artifactId: string): Promise<string> {
-  const row = (await database.query<{ title: string }>(
-    'SELECT title FROM canon.document_version WHERE artifact_id = $1', [artifactId],
-  )).rows[0];
-  if (row === undefined) throw new Error('The requester cannot write this memory.');
-  return keptTitle(row.title);
+type StoredTitle = { readonly title: string; readonly fromText: boolean; readonly body: string };
+
+// The title that a correction keeps, and whether it came from the text: of
+// this version, or of the earlier one that this title was carried from. A read
+// gives the shown title, where List<User> is List(User), so the caller
+// authorizes that read first.
+async function storedTitle(database: DatabaseHandle, artifactId: string): Promise<StoredTitle> {
+  const { rows } = await database.query<{ title: string; opening: string; body: string | null }>(
+    `WITH RECURSIVE version(artifact_id, depth) AS (
+       SELECT $1::text, 0
+       UNION ALL SELECT memory.prior_artifact_id, version.depth + 1 FROM version
+         JOIN canon.memory_record memory ON memory.artifact_id = version.artifact_id
+        WHERE memory.prior_artifact_id IS NOT NULL AND version.depth < 100
+     )
+     SELECT document.title, left(document.body, 1000) AS opening, CASE WHEN version.depth = 0 THEN document.body END AS body
+       FROM version JOIN canon.document_version document ON document.artifact_id = version.artifact_id ORDER BY version.depth`,
+    [artifactId],
+  );
+  const [row] = rows;
+  if (row === undefined || row.body === null) throw new Error('The requester cannot write this memory.');
+  const changed = rows.findIndex((one) => one.title !== row.title);
+  return {
+    title: keptTitle(row.title), body: row.body,
+    fromText: rows.slice(0, changed === -1 ? rows.length : changed).some((one) => cleanTitle(firstLineTitle(one.opening)) === row.title),
+  };
 }
 
 // Whether the record holds this statement. The caller authorizes its read first.
@@ -1600,6 +1494,19 @@ export async function afterKeyRace<T>(
         || attempt === KEY_RACE_ATTEMPTS) throw error;
     }
   }
+}
+
+// The connection of the writer's own memories. Only the first memory of a
+// person makes and authorizes it; each later one finds it in one read.
+async function memoryConnection(
+  database: DatabaseHandle, source: ReturnType<typeof registerMemorySource>, actorPrincipal: string, now: string,
+): Promise<string> {
+  const legacySource = registerMemorySource(actorPrincipal);
+  const held = await authorizedConnection(database, [legacySource, source]);
+  if (held !== null) return held;
+  const { connectionId } = await registerSourceConnection({ database, source, legacySource, actorPrincipal, now });
+  await authorizeSourceConnection({ database, connectionId, actorPrincipal, now });
+  return connectionId;
 }
 
 export async function recordInteractionMemory(input: {
@@ -1631,6 +1538,9 @@ export async function recordInteractionMemory(input: {
   // entry (slice W4a). The same option, and the same catch-up through
   // `index rebuild`, already exist for a project revision.
   readonly rebuildProjection?: boolean;
+  // False compares the text with no other memory of the writer: the quality
+  // verdict then names no duplicate. A batch reports no verdict.
+  readonly comparesRecent?: boolean;
   readonly memoryKey?: string;
   readonly priorArtifactId?: string;
   readonly changeReason?: string;
@@ -1858,7 +1768,7 @@ export async function recordInteractionMemory(input: {
   const title = memoryTitle({
     named: namedTitle, memoryType: input.memoryType, text,
     prior: prior === null || priorArtifactId === undefined ? null : {
-      title: prior.title,
+      ...prior,
       readersHoldPrior: inherits || (namedTitle === undefined && readersHoldPrior(
         priorAudience, accessSegmentIds, input.actorPrincipal,
       )),
@@ -1866,10 +1776,15 @@ export async function recordInteractionMemory(input: {
   });
   const quality = assessMemoryQuality({
     text, title,
-    activeMemories: await recentActiveMemories(input.database, input.actorPrincipal, priorArtifactId ?? null),
+    ...(input.comparesRecent === false ? {} : {
+      activeMemories: await recentActiveMemories({ ...input, now }, priorArtifactId ?? null),
+    }),
   });
   // Each writer can act on them: a record of their own takes a new text.
-  const hints = learningFormHints(recordKey, text);
+  const hints = [
+    ...learningFormHints(recordKey, text),
+    ...keptTitleHints({ named: namedTitle, title, prior, text }),
+  ];
   const memoryTenant = await sessionTenant(input.database);
   const memorySource = registerMemorySource(input.actorPrincipal, memoryTenant);
 
@@ -1936,18 +1851,9 @@ export async function recordInteractionMemory(input: {
   // Design LC, slice LC5: on a hosted runtime each transaction of the write
   // checks the ledger before its commit, so a doubted chain stores nothing.
   const outcomes = await ledgerCheckedWrite(input.database, async () => {
-    const memoryConnection = await registerSourceConnection({
-      database: input.database, source: memorySource,
-      legacySource: registerMemorySource(input.actorPrincipal),
-      actorPrincipal: input.actorPrincipal, now,
-    });
-    await authorizeSourceConnection({
-      database: input.database, connectionId: memoryConnection.connectionId,
-      actorPrincipal: input.actorPrincipal, now,
-    });
+    const connectionId = await memoryConnection(input.database, memorySource, input.actorPrincipal, now);
     return captureArtifacts({
-      database: input.database, blobStore: input.blobStore,
-      connectionId: memoryConnection.connectionId, actorPrincipal: input.actorPrincipal,
+      database: input.database, blobStore: input.blobStore, connectionId, actorPrincipal: input.actorPrincipal,
       actorAgent: input.actorAgent, now,
       // The check above reads the audience that the writer names. A concurrent
       // write can have stored the same statement for the tenant, so that this
@@ -1969,22 +1875,27 @@ export async function recordInteractionMemory(input: {
         // The same call twice at once, as a client sends it again after a lost
         // answer: the second one reads the store again and finds the first. A
         // write that no retry may make is refused above.
-        if (priorArtifactId === undefined && (await transaction.query(
+        const written = outcomes[1]?.artifactId;
+        const [slot, held] = await Promise.all([priorArtifactId !== undefined ? null : transaction.query(
           `SELECT 1 FROM canon.memory_record memory
              JOIN canon.artifact evidence ON evidence.artifact_id = memory.source_artifact_id
             WHERE memory.creator_principal = $1 AND memory.state = 'active' AND memory.artifact_id <> $3
               AND ${notDeleted('memory.artifact_id')}
               AND evidence.native_metadata ->> 'content_kind' = 'interaction_evidence'
               AND evidence.native_metadata ->> 'interaction_id' = $2 LIMIT 1`,
-          [input.actorPrincipal, interactionId, outcomes[1]?.artifactId ?? ''],
-        )).rows.length > 0) throw new MemoryKeyRace('The interaction holds another active record.');
+          [input.actorPrincipal, interactionId, written ?? ''],
+        ), input.audienceNamed === true && typeof written === 'string' ? memoryAudience(transaction, written) : null]);
+        if (slot !== null && slot.rows.length > 0) throw new MemoryKeyRace('The interaction holds another active record.');
+        // The same record again, after it was dismissed or deleted here: nothing
+        // is stored and no record is active, so it is not reported as written
+        // (#1564). An import repeats the instant of each revision.
+        if (outcomes[1]?.outcome === 'duplicate' && (await transaction.query<{ state: string }>(
+          'SELECT state FROM canon.memory_record WHERE artifact_id = $1', [outcomes[1].artifactId],
+        )).rows[0]?.state !== 'active') throw new Error(CLOSED_RECORD_MESSAGE);
         // A repeat at the instant of its prior finds the evidence that is
-        // there, with the readers that it has, also when its record was
-        // dismissed since. It cannot take the audience that the writer names,
-        // so it is refused, not reported as done.
-        const written = outcomes[1]?.artifactId;
-        if (input.audienceNamed === true && typeof written === 'string'
-          && audienceChange(await memoryAudience(transaction, written), accessSegmentIds, input.actorPrincipal) !== null) {
+        // there, with the readers that it has. It cannot take the audience that
+        // the writer names, so it is refused, not reported as done.
+        if (held !== null && audienceChange(held, accessSegmentIds, input.actorPrincipal) !== null) {
           throw new Error('The memory audience is not available.');
         }
         // The same for the level: the evidence that is there keeps its own.

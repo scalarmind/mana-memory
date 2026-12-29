@@ -4,7 +4,7 @@
 // these fields, so it reaches no write that the command line cannot make
 // directly. An unknown command or field is refused.
 import {
-  meaningMana,
+  chooseMeaningMana, meaningMana,
   exportMemoriesMana, grantLocalAgentMana, listMemoriesMana, rememberInteractionMana, revokeLocalAgentMana, searchMana, verifyLedgerMana,
 } from '../application.ts';
 import { sha256Hex } from '../knowledge/artifact-identity.ts';
@@ -12,6 +12,7 @@ import { assertPrivateStateDirectory } from '../storage/state-directory.ts';
 import type { SearchJudgment } from '../search/judged.ts';
 import { exportFolderOf, readExportStatus, setExportFolder, treeShown, type ExportStatus } from './export-folder.ts';
 import type { MeaningView } from './meaning.ts';
+import type { ModelName } from './meaning-model.ts';
 import { judgeView, judgmentLine, localJudge, switchJudge, testJudge, type JudgeView } from './judge.ts';
 import { actingAgentOf, agentName, readAgents, tokenVariable, writeAgents } from './agents.ts';
 
@@ -36,7 +37,8 @@ export type AdminRequest =
   | { readonly verb: 'judge-test' }
   | { readonly verb: 'meaning-status' }
   | { readonly verb: 'meaning-on' }
-  | { readonly verb: 'meaning-off' };
+  | { readonly verb: 'meaning-off' }
+  | { readonly verb: 'meaning-use'; readonly model: string };
 
 // The export folder with its last export, or null when none is set.
 export type ExportView = { readonly folder: string; readonly status: ExportStatus | null } | null;
@@ -66,6 +68,7 @@ export type AdminResults = {
   readonly 'meaning-status': MeaningView;
   readonly 'meaning-on': MeaningView;
   readonly 'meaning-off': MeaningView;
+  readonly 'meaning-use': MeaningView;
 };
 
 const LIST_PAGE = 100;
@@ -88,6 +91,7 @@ const FIELDS: Readonly<Record<AdminRequest['verb'], { readonly required: readonl
   'meaning-status': { required: [], optional: [] },
   'meaning-on': { required: [], optional: [] },
   'meaning-off': { required: [], optional: [] },
+  'meaning-use': { required: ['model'], optional: [] },
 };
 
 // The request a socket carries, checked field by field.
@@ -109,6 +113,11 @@ export function parseAdminRequest(value: unknown): AdminRequest {
     throw new Error(`The memory type is one of ${MEMORY_TYPES.join(', ')}.`);
   }
   return held as AdminRequest;
+}
+
+export function modelNamed(value: string): ModelName {
+  if (value !== 'google' && value !== 'granite') throw new Error('The model is google or granite.');
+  return value;
 }
 
 async function exportView(stateRoot: string): Promise<ExportView> {
@@ -134,6 +143,8 @@ async function run(stateDirectory: string, request: AdminRequest): Promise<Admin
       await writeAgents(paths.root, [...agents, {
         name, actingAgent, grantId: grant.grantId, tokenSha256: request.tokenSha256, createdAt: new Date().toISOString(),
       }]);
+      // The first session of a new store finds its model chosen. A store that cannot choose now does it later.
+      await chooseMeaningMana(stateDirectory).catch(() => undefined);
       return { name, grantId: grant.grantId };
     }
     case 'agent-remove': {
@@ -180,6 +191,8 @@ async function run(stateDirectory: string, request: AdminRequest): Promise<Admin
     case 'meaning-on':
     case 'meaning-off':
       return meaningMana({ stateDirectory, on: request.verb === 'meaning-on' });
+    case 'meaning-use':
+      return meaningMana({ stateDirectory, use: modelNamed(request.model) });
     case 'memory-list': {
       const prefix = request.prefix;
       const listed: { readonly memoryKey: string | null; readonly title: string | null }[] = [];

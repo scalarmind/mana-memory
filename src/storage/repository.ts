@@ -77,42 +77,80 @@ const LEDGER_LOCK_NAMESPACE = 0x4c454447;
 // no two paths make a lock cycle on a row (slice X1, fixes). A path that
 // takes another advisory lock takes that lock before this one, so no two
 // paths take two locks in opposite order.
+//
+// The lock ends with the transaction, so an append in a transaction that holds
+// it does not ask for it again. A rollback to a savepoint gives back a lock
+// that was taken after the savepoint: that code calls ledgerLockUnknown.
+const ledgerHolders = new WeakSet<DatabaseTransaction>();
+
+export function ledgerLockUnknown(transaction: DatabaseTransaction): void {
+  ledgerHolders.delete(transaction);
+}
+
 export async function lockTenantLedger(transaction: DatabaseTransaction): Promise<void> {
   await transaction.query(
     `SELECT pg_advisory_xact_lock($1::int, hashtext('ledger:' || COALESCE(current_setting('app.tenant_id', true), '')))`,
     [LEDGER_LOCK_NAMESPACE],
   );
+  ledgerHolders.add(transaction);
 }
 
-export async function appendEvent(transaction: DatabaseTransaction, draft: EventDraft): Promise<SealedEvent> {
+// The statements of one transaction that were sent and whose answers are read
+// later: inserts that no other step waits for. The server runs them in the
+// order sent, before each statement that comes after them. `settled` comes
+// before the commit; it gives the first error, in that order.
+export class SentStatements {
+  private readonly sent: Promise<unknown>[] = [];
+
+  add(statement: Promise<unknown>): void {
+    statement.catch(() => undefined);
+    this.sent.push(statement);
+  }
+
+  async settled(): Promise<void> {
+    for (const statement of this.sent) await statement;
+  }
+
+  // After one of them failed, the server refuses the next statement with
+  // 25P02. The error that names the cause is the earlier one.
+  async cause(error: unknown): Promise<unknown> {
+    if ((error as { code?: unknown } | null)?.code !== '25P02') return error;
+    return this.settled().then(() => error, (first: unknown) => first);
+  }
+}
+
+// `sent` takes the insert, so the caller goes on without its answer. The
+// caller then waits for all of `sent` before its transaction commits: the
+// answer names the chain that the check before the commit verifies.
+export async function appendEvent(transaction: DatabaseTransaction, draft: EventDraft, sent?: SentStatements): Promise<SealedEvent> {
   if (!isCatalogEventType(draft.type)) {
     throw new Error(`The event type ${draft.type} is not in the event catalog.`);
   }
   assertCatalogPayload(draft.type, draft.payload);
   // The lock comes before the head read, so the appends of one tenant are
   // serial and each one links to the event before it.
-  await lockTenantLedger(transaction);
+  if (!ledgerHolders.has(transaction)) await lockTenantLedger(transaction);
   // The head is the tenant's; the number comes from the one allocator every
   // tenant shares, so two tenants never write the same primary key
   // (migration 042). The read names the tenant as well as row-level security
   // does: a session that bypasses the policy (the local PGlite superuser, a
   // database admin) otherwise linked a tenant's event to another tenant's
   // head, which the strict chain rule refuses (design LC, slice LC1).
-  const headResult = await transaction.query<{ seq: number | bigint; hash: string }>(
-    "SELECT seq, hash FROM canon.event WHERE tenant_id = current_setting('app.tenant_id', true) ORDER BY seq DESC LIMIT 1",
-  );
   // A database replayed only up to an earlier migration has no allocator
   // yet; it numbers from its head as before.
-  const allocated = await transaction.query<{ seq: number | bigint | string | null }>(
-    "SELECT nextval(to_regclass('canon.event_seq')) AS seq",
-  );
+  const [headResult, allocated] = await Promise.all([
+    transaction.query<{ seq: number | bigint; hash: string }>(
+      "SELECT seq, hash FROM canon.event WHERE tenant_id = current_setting('app.tenant_id', true) ORDER BY seq DESC LIMIT 1",
+    ),
+    transaction.query<{ seq: number | bigint | string | null }>("SELECT nextval(to_regclass('canon.event_seq')) AS seq"),
+  ]);
   const headRow = headResult.rows[0];
   const next = allocated.rows[0]?.seq ?? null;
   const event = seal(headRow === undefined ? null : {
     sequence: BigInt(headRow.seq),
     hash: headRow.hash,
   }, draft, next === null ? undefined : BigInt(next));
-  const stored = await transaction.query<{ tenant_id: string }>(
+  const stored = transaction.query<{ tenant_id: string }>(
     `INSERT INTO canon.event(
       seq, type, payload, recorded_at, valid_from, actor_principal, actor_agent,
       policy_epoch, canonical_form_version, prev_hash, hash
@@ -128,7 +166,9 @@ export async function appendEvent(transaction: DatabaseTransaction, draft: Event
   // tenant the stored row names is the chain that the check before the
   // commit verifies, and its type tells whether a hold refuses it (design
   // LC, slice LC5).
-  markCanonicalChange(transaction, stored.rows[0]?.tenant_id, event.type);
+  const marked = stored.then((row) => { markCanonicalChange(transaction, row.rows[0]?.tenant_id, event.type); });
+  if (sent === undefined) await marked;
+  else sent.add(marked);
   return event;
 }
 
@@ -251,6 +291,19 @@ export async function authorizeSourceConnection(input: {
   });
 }
 
+// Whether the connection is there and authorized, in one read. A caller that
+// gets the identifier needs neither of the two steps above.
+export async function authorizedConnection(database: DatabaseClient, sources: readonly SourceRegistration[]): Promise<string | null> {
+  const held = await database.query<{ connection_id: string; status: string }>(
+    `SELECT connection_id, status FROM canon.source_connection
+      WHERE connection_id = ANY($1::text[]) AND tenant_id = current_setting('app.tenant_id', true)`,
+    [sources.map((source) => source.connectionId)],
+  );
+  // The first source wins, as in registerSourceConnection.
+  const found = sources.map((source) => held.rows.find((row) => row.connection_id === source.connectionId)).find((row) => row !== undefined);
+  return found?.status === 'authorized' ? found.connection_id : null;
+}
+
 export async function sourceConnection(
   database: DatabaseClient,
   connectionId: string,
@@ -268,17 +321,6 @@ export async function sourceConnection(
     approvedRoot: row.approved_root,
     status: row.status,
   };
-}
-
-export async function seenSourceIds(
-  database: DatabaseClient,
-  connectionId: string,
-): Promise<ReadonlySet<string>> {
-  const result = await database.query<{ source_native_id: string }>(
-    'SELECT source_native_id FROM canon.source_record WHERE connection_id = $1',
-    [connectionId],
-  );
-  return new Set(result.rows.map((row) => row.source_native_id));
 }
 
 export async function readLedger(database: DatabaseClient): Promise<readonly SealedEvent[]> {

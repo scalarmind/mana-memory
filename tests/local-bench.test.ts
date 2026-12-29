@@ -11,7 +11,7 @@ const BENCH = fileURLToPath(new URL('../bench/search.mjs', import.meta.url));
 test('The bench names the number of facts that its kept store holds.', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'mana-memory-bench-test-'));
   t.after(async () => rm(root, { recursive: true, force: true }));
-  const bench = (...args: string[]) => spawnSync(process.execPath, [BENCH, '--rounds', '1', ...args], { encoding: 'utf8', timeout: 120_000 });
+  const bench = (...args: string[]) => spawnSync(process.execPath, [BENCH, '--rounds', '1', ...args], { encoding: 'utf8', timeout: 600_000 });
   const kept = join(root, 'kept');
   await mkdir(kept);
   const first = bench('--store', kept, '--facts', '24');

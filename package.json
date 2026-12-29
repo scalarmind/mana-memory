@@ -1,12 +1,12 @@
 {
   "name": "mana-memory",
-  "version": "0.5.1",
+  "version": "0.6.0",
   "private": true,
   "description": "Mana Memory: a self-hosted memory store for your AI agents, on your machine.",
   "license": "SEE LICENSE IN LICENSE.md",
   "type": "module",
   "engines": {
-    "node": ">=26"
+    "node": ">=26.15.1"
   },
   "scripts": {
     "mana": "node src/cli.ts",

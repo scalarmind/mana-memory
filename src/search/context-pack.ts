@@ -22,7 +22,7 @@ export type ContextPackItem = {
   // whether this item's text may cross the account boundary.
   readonly classification?: SearchResult['classification'];
   readonly purpose: readonly string[];
-  readonly source: { readonly type: string; readonly connectionId: string; readonly url: string };
+  readonly source: { readonly type: string; readonly connectionId: string; readonly nativeUserId: string; readonly url: string };
   readonly provenance: readonly ProvenanceView[];
   readonly representationLevel: 'R0' | 'R1' | 'R2';
   readonly r0: { readonly text: string; readonly source: 'summary' | 'fallback' };
@@ -454,7 +454,7 @@ export async function assembleContextPack(input: {
       contentKind: candidate.hit.contentKind, knowledgeRole: candidate.hit.knowledgeRole,
       ...(candidate.hit.classification === undefined ? {} : { classification: candidate.hit.classification }),
       purpose: [...candidate.ranks.keys()].sort(),
-      source: { type: candidate.hit.source.type, connectionId: candidate.hit.source.connectionId, url: candidate.hit.sourceUrl },
+      source: { type: candidate.hit.source.type, connectionId: candidate.hit.source.connectionId, nativeUserId: candidate.hit.source.nativeUserId, url: candidate.hit.sourceUrl },
       provenance: artifact?.evidence?.provenance ?? candidate.hit.provenance,
       representationLevel: evidence.length > 0 ? 'R2' : r1 === null ? 'R0' : 'R1',
       r0, r1,

@@ -5,6 +5,7 @@ import { captureArtifacts, type CaptureOutcome } from '../ingestion/capture.ts';
 import {
   type DeltaDatabase, requireProjectionUpdated, updatedGeneration, updateProjection, writeWithProjectionDelta,
 } from '../search/projection-delta.ts';
+import { eraseHeldNotes, heldLeftToPurge, heldRevision, secretRevision } from '../security/quarantine.ts';
 import type { BlobStore } from '../storage/blob-store.ts';
 import { ledgerCheckedWrite, verifyLedgerAfterWrite } from '../storage/ledger-check.ts';
 import { appendEvent, lockTenantLedger, sourceConnection } from '../storage/repository.ts';
@@ -29,9 +30,11 @@ export type LocalFile = {
 // skipped files is never one integer a person cannot open. Move 214 adds
 // 'deleted': the file holds the content of a record that a person deleted.
 // Issue #183 adds 'restricted_source': its carry would widen a restricted memory.
+// Issue #1570 adds 'secret_content': its text was held for a possible secret and is gone,
+// and 'held_content': the same for another reason of the check.
 export const LOCAL_SKIP_REASONS = [
   'hidden_or_ignored', 'secret_name', 'link', 'unsupported_type', 'too_large', 'not_a_file', 'unreadable',
-  'deleted', 'restricted_source',
+  'deleted', 'restricted_source', 'secret_content', 'held_content',
 ] as const;
 export type LocalSkipReason = typeof LOCAL_SKIP_REASONS[number];
 export type LocalSkip = { readonly path: string; readonly reason: LocalSkipReason };
@@ -188,7 +191,7 @@ export async function planLocalSync(input: {
     }
     // Move 214: as in the sync, the content of a deleted record is skipped.
     const earlier = await revisionRecord(input.database, input.connectionId, normalized.artifact.nativeId);
-    if (earlier?.deleted === true) skipped.push({ path: file.relativePath, reason: 'deleted' });
+    if (earlier?.deleted === true) skipped.push({ path: file.relativePath, reason: earlier.gone });
     else toCapture += 1;
   }
   let missing = 0;
@@ -221,27 +224,38 @@ export async function localInventory(
 
 // Move 214 for the vault plan (Move 192): the revision native ids of this
 // connection whose record a person deleted, so a plan never asks for them.
-export async function deletedLocalRevisions(database: DatabaseHandle, connectionId: string): Promise<ReadonlySet<string>> {
-  const rows = await database.query<{ source_native_id: string }>(
-    `SELECT r.source_native_id FROM canon.source_record r JOIN canon.artifact a ON a.artifact_id = r.artifact_id
-      WHERE r.connection_id = $1 AND a.deleted_seq IS NOT NULL`, [connectionId],
-  );
-  return new Set(rows.rows.map((row) => row.source_native_id));
+// Issue #1570: and those that the check found a possible secret in. One that the
+// check held for another reason is in neither, also when its text is gone.
+export async function refusedLocalRevisions(database: DatabaseHandle, connectionId: string): Promise<{
+  readonly deleted: ReadonlySet<string>; readonly secret: ReadonlySet<string>;
+}> {
+  const rows = (await database.query<{ source_native_id: string; secret: boolean }>(
+    `SELECT r.source_native_id, ${secretRevision('r')} AS secret
+       FROM canon.source_record r JOIN canon.artifact a ON a.artifact_id = r.artifact_id
+      WHERE r.connection_id = $1 AND ((a.deleted_seq IS NOT NULL AND NOT ${heldRevision('r')}) OR ${secretRevision('r')})`, [connectionId],
+  )).rows;
+  const ids = (secret: boolean): ReadonlySet<string> => new Set(rows.filter((row) => row.secret === secret).map((row) => row.source_native_id));
+  return { deleted: ids(false), secret: ids(true) };
 }
 
 // Move 214: the record that one revision of a file resolved to in an earlier
 // run, found by the revision's native id (its path and its content hash).
 async function revisionRecord(database: Pick<DatabaseClient, 'query'>, connectionId: string, revisionNativeId: string): Promise<{
-  readonly artifactId: string; readonly eventSequence: number | bigint; readonly deleted: boolean;
+  readonly artifactId: string; readonly eventSequence: number | bigint; readonly deleted: boolean; readonly secret: boolean;
+  // Why its text is not here, when the record is deleted.
+  readonly gone: LocalSkipReason;
 } | null> {
-  const result = await database.query<{ artifact_id: string; discovered_seq: number | bigint; deleted: boolean }>(
-    `SELECT r.artifact_id, r.discovered_seq, a.deleted_seq IS NOT NULL AS deleted
+  const result = await database.query<{ artifact_id: string; discovered_seq: number | bigint; deleted: boolean; secret: boolean; held: boolean }>(
+    `SELECT r.artifact_id, r.discovered_seq, a.deleted_seq IS NOT NULL AS deleted, ${secretRevision('r')} AS secret, ${heldRevision('r')} AS held
        FROM canon.source_record r JOIN canon.artifact a ON a.artifact_id = r.artifact_id
       WHERE r.connection_id = $1 AND r.source_native_id = $2`, [connectionId, revisionNativeId],
   );
   const row = result.rows[0];
   return row === undefined ? null
-    : { artifactId: row.artifact_id, eventSequence: row.discovered_seq, deleted: row.deleted };
+    : {
+      artifactId: row.artifact_id, eventSequence: row.discovered_seq, deleted: row.deleted, secret: row.secret,
+      gone: row.secret ? 'secret_content' : row.held ? 'held_content' : 'deleted',
+    };
 }
 
 // What the inventory holds for one file now. The caller holds the ledger lock,
@@ -444,8 +458,11 @@ export type LocalApplyResult = {
   readonly unchanged: number;
   // The paths whose capture was quarantined.
   readonly quarantined: readonly string[];
+  // Those of them that hold a possible secret.
+  readonly secret: readonly string[];
   // Files with no text ('unreadable'), with a deleted record's content
-  // ('deleted'), or with a refused carry ('restricted_source').
+  // ('deleted'), with a held text that is gone ('secret_content' and
+  // 'held_content'), or with a refused carry ('restricted_source').
   readonly skipped: readonly LocalSkip[];
   // Files left for the next run by the capture bound; they are seen.
   readonly remaining: number;
@@ -478,6 +495,7 @@ export async function applyLocalFiles(input: {
   const seen = new Set<string>();
   const outcomes: CaptureOutcome[] = [];
   const quarantined: string[] = [];
+  const secret: string[] = [];
   const skipped: LocalSkip[] = [];
   const unprocessed: string[] = [];
   let unchanged = 0;
@@ -511,7 +529,7 @@ export async function applyLocalFiles(input: {
     const earlier = await revisionRecord(input.database, input.connectionId, normalized.artifact.nativeId);
     type Resolved = {
       readonly artifactId: string; readonly eventSequence: number | bigint;
-      readonly outcome: CaptureOutcome | null; readonly deleted: boolean;
+      readonly outcome: CaptureOutcome | null; readonly deleted: boolean; readonly secret: boolean;
     };
     const actor = { actorPrincipal: input.actorPrincipal, actorAgent: input.actorAgent, now: input.now };
     // The revision that this one replaces is read here, under the ledger lock:
@@ -545,8 +563,8 @@ export async function applyLocalFiles(input: {
       let resolved: Resolved;
       let recorded = false;
       if (earlier?.deleted === true) {
-        skipped.push({ path: file.relativePath, reason: 'deleted' });
-        resolved = { artifactId: earlier.artifactId, eventSequence: earlier.eventSequence, outcome: null, deleted: true };
+        skipped.push({ path: file.relativePath, reason: earlier.gone });
+        resolved = { ...earlier, outcome: null };
       } else {
         // Seen, so it is not marked missing, and left for the next run.
         if (input.maximumCaptures !== undefined && outcomes.length >= input.maximumCaptures) {
@@ -568,7 +586,7 @@ export async function applyLocalFiles(input: {
             // the new bytes, and the record stays deleted.
             const record = await revisionRecord(transaction, input.connectionId, normalized.artifact.nativeId);
             if (record === null) throw new Error('The local source record is absent after capture.');
-            const value = { artifactId: outcome.artifactId, eventSequence: record.eventSequence, outcome, deleted: record.deleted };
+            const value = { artifactId: outcome.artifactId, eventSequence: record.eventSequence, outcome, deleted: record.deleted, secret: record.secret };
             captured.value = value;
             if (outcome.outcome !== 'captured') return;
             await recordFile(transaction, value);
@@ -606,6 +624,7 @@ export async function applyLocalFiles(input: {
       }
       if (resolved.outcome !== null) outcomes.push(resolved.outcome);
       if (resolved.outcome?.outcome === 'quarantined') quarantined.push(file.relativePath);
+      if (resolved.outcome?.outcome === 'quarantined' && resolved.secret) secret.push(file.relativePath);
     } catch (error) {
       // Issue #183: a refused carry rolls back this file's step only. The
       // file is named and stays out of the inventory, so each run takes it
@@ -614,7 +633,7 @@ export async function applyLocalFiles(input: {
       skipped.push({ path: file.relativePath, reason: 'restricted_source' });
     }
   }
-  return { seen, outcomes, unchanged, quarantined, skipped, remaining, unprocessed };
+  return { seen, outcomes, unchanged, quarantined, secret, skipped, remaining, unprocessed };
 }
 
 // Every file that the inventory holds and the run did not see is marked
@@ -724,10 +743,15 @@ export async function synchronizeLocal(input: {
   const skipped = [...scanned.skipped, ...applied.skipped];
   // A file that resolved to a deleted record can archive the revision that
   // it replaced, so it also asks for a rebuild.
-  const deletedFiles = applied.skipped.filter((skip) => skip.reason === 'deleted').length;
+  const deletedFiles = applied.skipped.filter((skip) => ['deleted', 'secret_content', 'held_content'].includes(skip.reason)).length;
+  // Issue #1570: the held text of a file that was repaired or left goes.
+  const gone = await eraseHeldNotes({
+    database: input.database, blobStore: input.blobStore, connectionId: input.connectionId,
+    actorPrincipal: input.actorPrincipal, now: input.now, failure: heldLeftToPurge(),
+  });
   const finished = await finishLocalSync({
     database: input.database, connectionId: input.connectionId,
-    changed: applied.outcomes.length > 0 || missing > 0 || deletedFiles > 0,
+    changed: applied.outcomes.length > 0 || missing > 0 || deletedFiles > 0 || gone.length > 0,
     actorPrincipal: input.actorPrincipal, now: input.now,
   });
   return {

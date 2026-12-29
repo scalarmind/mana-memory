@@ -18,7 +18,7 @@ export type StandingInstructions = {
   // The records that the text shows by their title only, for the read log.
   readonly titled: readonly { readonly artifactId: string }[];
   // Keys that did not fit the byte budget. An agent reads one with
-  // mana_memory_list and mana_memory_read when it needs it.
+  // mana_memory_read when it needs it.
   readonly omitted: readonly string[];
   // The omitted keys that the text shows without a title: it names the first
   // OMITTED_KEYS_NAMED of them and counts the rest.
@@ -169,7 +169,7 @@ function learningLine(learning: StandingLearningTitle): string {
   return titleLine(learning.title, learning.memoryKey);
 }
 
-const OMITTED_HEADING = 'Omitted for size (mana_memory_list by memoryKey, then mana_memory_read';
+const OMITTED_HEADING = 'Omitted for size (mana_memory_read by memoryKey';
 
 function bareKeys(keys: readonly string[], count = keys.length): string {
   const named = keys.slice(0, OMITTED_KEYS_NAMED);
@@ -269,6 +269,17 @@ export function buildStartWithoutRecords(input: { readonly rules?: string; reado
   ].join('\n\n');
 }
 
+// The teams that this agent may store for (2026-12-26). Nothing else tells an
+// agent that a team exists, so a fact for one team went to everybody or stayed
+// private. It stands behind the rules, which end before character 2,000, and
+// inside the 4,096 characters that Claude Code keeps.
+export const TEAMS_LISTED = 12;
+
+export function teamsLine(names: readonly string[]): string {
+  const more = names.length > TEAMS_LISTED ? `, and ${names.length - TEAMS_LISTED} more` : '';
+  return `Teams of this person: ${names.slice(0, TEAMS_LISTED).join(', ')}${more}. No colleague reads a private record. So store what a team settled and keeps to itself, or what would do harm outside it (a price floor, a limit), with audience "team:<name>": only that team reads it. Keep private what is personal, or for fewer people than the team. What another team can need stays for the whole organization. When you cannot tell, ask the person.`;
+}
+
 export function buildStandingInstructions(input: {
   readonly memories: readonly StandingMemory[];
   // Newest first: the newest titles are the ones that the room holds.
@@ -288,6 +299,8 @@ export function buildStandingInstructions(input: {
   // paste. They ride ahead of every stored section and are never dropped for
   // size.
   readonly rules?: string;
+  // The teams of the agent, as teamNames shows them (teamsLine).
+  readonly teams?: readonly string[];
   // The skill roster section (Moves 177 and 189), already bounded. It is
   // charged to the digest reserve, not to the records, so it displaces
   // learning titles and never a config/ record.
@@ -334,6 +347,7 @@ export function buildStandingInstructions(input: {
   // 4,096 characters that Claude Code keeps, so a stall in storing still shows.
   let text = `${input.rules === undefined ? CHAT_FIRST_LINE : CODING_FIRST_LINE}\n\n${DATA_LINE}`;
   if (input.rules !== undefined) text += `\n\n${input.rules.trim()}`;
+  if (input.teams !== undefined && input.teams.length > 0) text += `\n\n${teamsLine(input.teams)}`;
   if (input.libraryWhen !== undefined && input.libraryWhen !== '') text += `\n\n${input.libraryWhen.trim()}`;
   if (input.stored !== undefined) text += `\n\n${storedActivityLine(input.stored)}`;
   if (input.readAt !== undefined) text += `\n\nRead on ${dayOf(input.readAt)}. On a later day, call mana_standing_instructions again.`;
@@ -404,7 +418,7 @@ export function buildStandingInstructions(input: {
   if (learnings.length > 0) {
     // The digest always fits at least its heading; titles follow until the
     // bound, and the rest is a count with the call that lists them.
-    const heading = `\n\n## learning/ titles (${active} active; ${TITLES_NOTE}; mana_memory_list by memoryKey then mana_memory_read gives one body)`;
+    const heading = `\n\n## learning/ titles (${active} active; ${TITLES_NOTE}; mana_memory_read by memoryKey gives one body)`;
     const overflow = (count: number): string => `\n… and ${count} more; list them with mana_memory_list memoryKeyPrefix learning/`;
     if (Buffer.byteLength(text + heading + overflow(active), 'utf8') <= titleBytes) {
       text += heading;

@@ -7,12 +7,13 @@ import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { initializeMana } from './application.ts';
 import { readRetrievalBounds } from './config/bounds.ts';
-import { MEMORY_TYPES, runAdminCommand, type AdminRequest, type AdminResults, type ExportView, type MemoryType } from './local/admin-commands.ts';
+import { MEMORY_TYPES, modelNamed, runAdminCommand, type AdminRequest, type AdminResults, type ExportView, type MemoryType } from './local/admin-commands.ts';
 import { requestAdminSocket } from './local/admin-socket.ts';
 import { CONTAINER_EXPORT_HINT, settleExports } from './local/export-folder.ts';
-import { meaningIsAbsent, settleMeaning, wakeMeaning, type MeaningView } from './local/meaning.ts';
-import { fetchModel, findModel, modelFolders } from './local/meaning-model.ts';
+import { lacksBoth, meaningIsAbsent, settleMeaning, wakeMeaning, type MeaningView } from './local/meaning.ts';
+import { BUILT_IN_MODELS, findModel, getModel, GOOGLE, GRANITE, lacksMemory, machineMemory, megabytes, modelFolders, sizeOf } from './local/meaning-model.ts';
 import { forgetJudgeToken, JUDGE_TOKEN_VARIABLE, SENT, storeJudgeToken, type JudgeView } from './local/judge.ts';
+import { nodeFault } from './local/node-version.ts';
 import { readAnswer, readHidden } from './local/prompt.ts';
 import { agentName, newAgentToken, readAgents, tokenSha256, tokenVariable } from './local/agents.ts';
 import {
@@ -56,6 +57,7 @@ With Docker, it is: docker compose exec mana mana
   judge forget                 Delete the stored token and turn judged search off.
   meaning on | off | status    Turn search by meaning on or off, or show it.
   meaning get                  Fetch the model of the search by meaning, when it is not here or damaged.
+  meaning use google | granite Change the model. Google's finds more; Granite is smaller and faster.
   settings                     Print a link to the settings page of the running server.
   prompt                       Print the prompt to paste into a connected agent.
   verify                       Check every event of the store's ledger.
@@ -63,7 +65,7 @@ With Docker, it is: docker compose exec mana mana
   store back                   Put that copy back, to go back to the earlier version.
   store backup <file>          Write the whole store as one file. Stop the server first.
   store restore <file>         Put that store in place; the store that is there moves aside.
-                               (With Docker, the README has the commands of these two.)
+                               (With Docker, docs/backup.md has the commands of these two.)
 
 The store is in --state, or MANA_STATE, or ~/.mana-memory. An empty MANA_STATE counts as unset.`;
 
@@ -139,7 +141,7 @@ async function storeCommand<R extends AdminRequest>(stateDirectory: string, requ
   } finally {
     await settleExports();
     // A lone command gives a new memory its vector; a large rest waits for the server.
-    await settleMeaning(request.verb === 'remember' || request.verb === 'meaning-on' ? 5_000 : 0);
+    await settleMeaning(request.verb === 'remember' || request.verb === 'meaning-on' || request.verb === 'meaning-use' ? 5_000 : 0);
   }
 }
 
@@ -175,14 +177,20 @@ function showExport(view: ExportView, output: Output, inContainer: boolean): num
   return 1;
 }
 
-const ABSENT = 'Search finds words only: the model of the search by meaning is not here (87 MB, one time, from huggingface.co). Next: mana meaning get';
+const absentLine = (): string => `Search finds words only: the model of the search by meaning is not here (${megabytes(sizeOf(lacksMemory(GOOGLE, machineMemory()) === undefined ? GOOGLE : GRANITE))} MB, one time, from huggingface.co). Next: mana meaning get`;
 
 function showMeaning(view: MeaningView, output: Output): number {
   output.log(`search by meaning: ${view.state !== 'no-model' ? view.state : view.problem === undefined ? 'off, the model is not here. Next: mana meaning get' : 'off'}`);
   if (view.model !== null) {
-    output.log(`model: ${view.model}`);
+    output.log(`model: ${view.name === undefined ? '' : `${BUILT_IN_MODELS[view.name].title}, `}${view.model}`);
     output.log(`memories ready: ${view.ready} of ${view.memories}`);
     if (view.unread !== undefined) output.log(`not read by the model, found by their words: ${view.unread}. To try them again now: mana meaning on`);
+    if (view.next !== undefined) {
+      output.log(`changing to: ${BUILT_IN_MODELS[view.next.name].title}`);
+      output.log(`memories read again: ${view.next.ready} of ${view.memories}. Until all are read, the search uses the model above.`);
+      if (view.next.problem !== undefined) output.log(`the change waits: ${view.next.problem} It goes on by itself.`);
+    } else if (view.why !== undefined) output.log(`${view.why} Mana Memory uses Granite. To try again: mana meaning use google`);
+    else if (view.name === 'granite') output.log('The model of Google finds more, and it is larger and slower. To change: mana meaning use google');
   }
   if (view.problem === undefined) return 0;
   output.error(`problem: ${view.problem}`);
@@ -202,11 +210,17 @@ export async function main(
   environment: Readonly<Record<string, string | undefined>> = process.env,
   output: Output = { log: (line) => console.log(line), error: (line) => console.error(line) },
   service: ServiceHost = realServiceHost(),
+  nodeVersion: string = process.versions.node,
 ): Promise<number> {
   const [command, sub, name] = words(args);
   if (command === undefined || command === 'help' || args.includes('--help')) {
     output.log(USAGE);
     return command === undefined ? 2 : 0;
+  }
+  const fault = nodeFault(nodeVersion);
+  if (fault !== undefined) {
+    output.error(fault);
+    return 1;
   }
   let stateDirectory: string | undefined;
   try {
@@ -235,7 +249,7 @@ export async function main(
       const absent = await meaningIsAbsent(paths.root, environment).catch(() => false);
       await storeCommand(stateDirectory, { verb: 'agent-add', name: held, tokenSha256: tokenSha256(token) });
       output.log(`Agent ${held} added.`);
-      if (absent) output.log(ABSENT);
+      if (absent) output.log(absentLine());
       if (url !== undefined) {
         output.log('Token (shown once), as the line for your shell profile:');
         output.log(`  export ${tokenVariable(held)}=${token}`);
@@ -406,15 +420,24 @@ export async function main(
       }
     }
     if (command === 'meaning') {
-      if (sub === 'get') {
+      if (sub === 'get' || (sub === 'use' && name !== undefined)) {
+        const named = sub === 'use' ? modelNamed(name as string) : undefined;
         const { root } = await assertPrivateStateDirectory(stateDirectory);
-        const { folder, damaged } = await findModel(root, true);
+        const lacks = lacksMemory(GOOGLE, machineMemory());
+        if (named !== undefined && (environment['MANA_MODEL_PROVIDER']?.trim() ?? '') !== '') throw new Error('MANA_MODEL_PROVIDER names the model of this store. Remove it first.');
+        const now = await storeCommand(stateDirectory, { verb: 'meaning-status' });
+        const wanted = named ?? now.wanted ?? (lacks === undefined ? 'google' : 'granite');
+        if (named === undefined && wanted === 'granite' && lacks !== undefined) output.log(`${lacks} Mana Memory takes Granite.`);
+        const model = BUILT_IN_MODELS[wanted];
+        // Before the download, not after it.
+        const small = lacksMemory(model, machineMemory()) ?? (named !== undefined && now.name !== undefined && now.name !== named && now.ready > 0 ? lacksBoth(named) : undefined);
+        if (small !== undefined) throw new Error(`${small} Nothing was changed.${named === undefined ? ' The words search alone.' : ''}`);
+        const { folder, damaged } = await findModel(root, true, model.files, modelFolders(root, model));
         if (folder === undefined) {
           if (damaged !== undefined) output.log(`The model file ${damaged} is damaged. It is replaced.`);
-          output.log('Fetching the model from huggingface.co (87 MB). Nothing of your store is sent.');
-          await fetchModel(modelFolders(root)[1] as string);
+          await getModel(root, model, (line) => output.log(line));
         }
-        return showMeaning(await storeCommand(stateDirectory, { verb: 'meaning-on' }), output);
+        return showMeaning(await storeCommand(stateDirectory, named === undefined ? { verb: 'meaning-on' } : { verb: 'meaning-use', model: named }), output);
       }
       if (sub === 'on' || sub === 'off') return showMeaning(await storeCommand(stateDirectory, { verb: `meaning-${sub}` }), output);
       if (sub === undefined || sub === 'status') return showMeaning(await storeCommand(stateDirectory, { verb: 'meaning-status' }), output);
@@ -434,8 +457,19 @@ export async function main(
       output.error(`The ledger is broken at event ${walked.brokenAt} (${walked.rule}).`);
       return 1;
     }
+    // The command that takes the access of an agent that came back with a store.
+    // In a container, the person runs commands from the machine.
+    const state = stateOption(args, environment) === undefined ? [] : ['--state', stateDirectory];
+    const removeCommand = (agent: string): string => (environment['MANA_IN_CONTAINER'] === '1'
+      ? ['docker', 'compose', 'exec', 'mana', 'mana', 'agent', 'remove', agent]
+      : ['node', CLI_PATH, 'agent', 'remove', agent, ...state]).map(shellWord).join(' ');
+    // After the way back an earlier version runs it. Before 0.4.0 its container has no
+    // "mana", and its server keeps every command out: so with the server stopped.
+    const removeInEarlier = (agent: string): string => (environment['MANA_IN_CONTAINER'] === '1'
+      ? `docker compose stop && docker compose run --rm mana agent remove ${shellWord(agent)} && docker compose up -d`
+      : removeCommand(agent));
     if (command === 'store' && (sub === 'copy' || sub === 'back')) {
-      const { ok, lines } = await (sub === 'copy' ? copyStore : putStoreBack)(stateDirectory);
+      const { ok, lines } = await (sub === 'copy' ? copyStore(stateDirectory) : putStoreBack(stateDirectory, removeInEarlier));
       for (const line of lines) (ok ? output.log : output.error)(line);
       return ok ? 0 : 1;
     }
@@ -444,11 +478,11 @@ export async function main(
         if (words(args).length > 3) throw new Error('Name one file. A name with a space needs quotes.');
         if (name === undefined && (sub === 'backup' ? process.stdout : process.stdin).isTTY) throw new Error(`Name a file: mana store ${sub} <file>`);
         if (sub === 'restore') {
-          for (const line of await restoreStore(stateDirectory, name)) output.log(line);
+          for (const line of await restoreStore(stateDirectory, removeCommand, name)) output.log(line);
           return 0;
         }
         // A file in the container of "docker compose run --rm" goes away with it.
-        if (name !== undefined && environment['MANA_IN_CONTAINER'] === '1') throw new Error('The file would stay in the container. "Back up and restore" in the README has the commands for Docker.');
+        if (name !== undefined && environment['MANA_IN_CONTAINER'] === '1') throw new Error('The file would stay in the container. docs/backup.md has the commands for Docker.');
         const path = await backUpStore(stateDirectory, name);
         // Standard output can be the backup, so every word goes to the other one.
         output.error(path === undefined ? 'The whole store is written.' : `The backup is complete: ${path}`);

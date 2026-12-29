@@ -45,7 +45,8 @@ import { notDeleted } from './storage/tombstone.ts';
 import { EditionGap } from './mcp/edition-gap.ts';
 import { exportNow, noteMemoryChange, type ExportStatus } from './local/export-folder.ts';
 import { localJudge } from './local/judge.ts';
-import { askedMeaning, meaningView, noteMeaningChange, startMeaning, switchMeaning, type MeaningView, type Store as MeaningStore } from './local/meaning.ts';
+import type { ModelName } from './local/meaning-model.ts';
+import { askedMeaning, chooseMeaning, meaningView, noteMeaningChange, startMeaning, switchMeaning, useBuiltIn, type AskedMeaning, type MeaningView, type Store as MeaningStore } from './local/meaning.ts';
 import { rankedSearch } from './local/ranked-search.ts';
 import { readExportMemories, type ExportedMemory } from './local/export-read.ts';
 import type { MeteredSurface } from './account/billing.ts';
@@ -147,11 +148,19 @@ function meaningStore(paths: StatePaths): MeaningStore {
 }
 
 // The state of the search by meaning, after an optional switch.
-export async function meaningMana(input: { readonly stateDirectory: string; readonly on?: boolean }): Promise<MeaningView> {
+export async function meaningMana(input: { readonly stateDirectory: string; readonly on?: boolean; readonly use?: ModelName }): Promise<MeaningView> {
   const paths = await assertPrivateStateDirectory(input.stateDirectory);
   const store = meaningStore(paths);
+  if (input.use !== undefined) await useBuiltIn(paths.root, input.use, store);
   if (input.on !== undefined) await switchMeaning(paths.root, input.on, store);
   return meaningView(paths.root, store);
+}
+
+// Which built-in model this store has. A new store chooses here, at its first agent
+// or its first use, so the opening of a session does not have to open the store for it.
+export async function chooseMeaningMana(stateDirectory: string): Promise<ModelName> {
+  const paths = await assertPrivateStateDirectory(stateDirectory);
+  return chooseMeaning(paths.root, meaningStore(paths));
 }
 
 export async function exportMemoriesMana(input: { readonly stateDirectory: string }): Promise<ExportStatus | null> {
@@ -673,6 +682,11 @@ export async function listMemoriesMana(input: {
 }
 
 // How many active learnings the requester may read, the glossary not counted.
+// One person has no team, so the start text names none.
+export async function teamNamesMana(_input: { readonly stateDirectory: string; readonly requester: RequesterVector }): Promise<readonly string[]> {
+  return [];
+}
+
 export async function learningCountMana(input: {
   readonly stateDirectory: string; readonly requester: RequesterVector; readonly now: string;
   readonly collectionIds?: readonly string[];
@@ -713,6 +727,7 @@ export async function explainMemoryMana(input: {
   readonly artifactId: string;
   readonly requester?: RequesterVector;
   readonly now?: string;
+  readonly collectionIds?: readonly string[];
   readonly readers?: Map<string, string>;
 }): Promise<ExplicitMemoryExplanation | null> {
   return withDatabase(input.stateDirectory, async (database, paths) => {
@@ -723,6 +738,7 @@ export async function explainMemoryMana(input: {
       artifactId: input.artifactId,
       requester: await operationRequester(database, input.requester, now),
       now,
+      ...(input.collectionIds === undefined ? {} : { collectionIds: input.collectionIds }),
     });
   });
 }
@@ -811,6 +827,8 @@ export async function searchMana(input: {
   // stands. The judgment reaches the caller through onJudgment.
   readonly judge?: JudgmentDeps | undefined;
   readonly onJudgment?: ((judgment: SearchJudgment) => void) | undefined;
+  // The question as numbers, from a caller that has them already.
+  readonly meaning?: AskedMeaning;
   // Hears why the words decided alone, unless the person turned the meaning off.
   readonly onWordsAlone?: (why: string) => void;
   // Hears, in one sentence, how many memories the model has not read.
@@ -819,7 +837,7 @@ export async function searchMana(input: {
 }): Promise<readonly SearchResult[]> {
   // Before the store opens: the model never holds it.
   const paths = await assertPrivateStateDirectory(input.stateDirectory);
-  const meaning = await askedMeaning(paths.root, input.query, input.onWordsAlone);
+  const meaning = input.meaning ?? await askedMeaning(paths.root, input.query, input.onWordsAlone, meaningStore(paths));
   const found = await withDatabase(input.stateDirectory, async (database) => {
     const now = input.now ?? new Date().toISOString();
     const requester = await operationRequester(database, input.requester, now);
@@ -1224,6 +1242,8 @@ export async function retrieveContextMana(input: {
   if (input.admissionMode === 'enforce') {
     throw new Error('Context admission enforcement is not available before the shadow gate passes.');
   }
+  // Before the store opens: a store with no choice yet makes it, and a question does not.
+  await chooseMeaning(paths.root, meaningStore(paths)).catch(() => undefined);
   return withDatabase(paths, async (database) => {
     const blobStore = await createBlobStore(paths);
     const now = input.now ?? new Date().toISOString();
@@ -1418,10 +1438,6 @@ const gap = (tool: string) => async (_input: object): Promise<never> => {
   throw new EditionGap(tool);
 };
 export const recordEvidenceFeedbackMana = gap('mana_evidence_feedback');
-export const startSessionMana = gap('mana_session_start');
-export const appendSessionMessagesMana = gap('mana_session_append');
-export const commitSessionMana = gap('mana_session_commit');
-export const proposeMemoryMana = gap('mana_memory_propose');
 // A skill bundle travels between a client and Mana Cloud only (#1129).
 export async function skillBundlePullMana(_input: object): Promise<{
   readonly skillKey: string; readonly artifactId: string; readonly hostedAt?: string;
@@ -1433,12 +1449,6 @@ export async function skillBundlePullMana(_input: object): Promise<{
   throw new EditionGap('mana_skill_pull');
 }
 export const uploadSkillArchiveMana = gap('mana_skill_upload');
-
-export async function readSessionMana(_input: object): Promise<{
-  readonly collectionIds: readonly string[]; readonly messages: readonly { readonly artifactId: string }[];
-} | null> {
-  throw new EditionGap('mana_session_read');
-}
 
 export async function answerMana(_input: object): Promise<{ readonly model: string | null }> {
   throw new EditionGap('mana_answer');

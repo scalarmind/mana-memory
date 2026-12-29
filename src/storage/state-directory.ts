@@ -1,5 +1,5 @@
-import { chmod, mkdir, stat } from 'node:fs/promises';
-import { isAbsolute, resolve } from 'node:path';
+import { chmod, mkdir, realpath, stat } from 'node:fs/promises';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { LOCAL_TENANT_ID } from './database.ts';
 import { isS3BlobTarget } from './blob-store.ts';
 
@@ -76,4 +76,23 @@ export async function assertPrivateStateDirectory(
     throw new Error('The state directory belongs to another user.');
   }
   return paths;
+}
+
+// Where a path leads when each link on the way is followed. What does not
+// exist yet is placed in the folder that would hold it.
+async function realPlace(path: string): Promise<string> {
+  try {
+    return await realpath(path);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || dirname(path) === path) throw error;
+    return join(await realPlace(dirname(path)), basename(path));
+  }
+}
+
+// Whether a path leads to a folder or into it. Both sides are followed: the
+// state directory itself can stand behind a link, as each temporary folder of
+// a Mac does, and a comparison with the name alone then refuses nothing.
+export async function leadsInto(folder: string, path: string): Promise<boolean> {
+  const way = relative(await realPlace(resolve(folder)), await realPlace(resolve(path)));
+  return way !== '..' && !way.startsWith(`..${sep}`) && !isAbsolute(way);
 }
